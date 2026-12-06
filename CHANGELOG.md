@@ -2,6 +2,26 @@
 
 Each section is also the text of the matching GitHub release.
 
+## Unreleased
+
+### Fixed
+
+- Desktop Mate showed "Please update to the latest version" and closed, on a
+  copy Steam reports as up to date (#38). The game validates its own build
+  before it lets you use it, and when that check fails it loads one of its
+  "UsagePeriodExpired" scenes and quits, without saying which check failed.
+  `dmhook.dll` now drops those two scene loads, so the game stays in its main
+  scene and keeps running. Its other scenes, including the one for a real
+  unrecoverable error, are untouched. `DM_LAUNCH_GUARD=off` brings the old
+  behaviour back.
+
+### Changed
+
+- `dmhook.dump` also takes `@Namespace.Class`, which writes that class's
+  fields and methods to `dmhook.log`, and `?text`, which lists the classes
+  whose name contains `text`. The game renames its own classes with every
+  build, so this is how to find what moved.
+
 ## v0.5.5
 
 Fixes the white screen on fast machines with Desktop Mate 1.17, confirmed

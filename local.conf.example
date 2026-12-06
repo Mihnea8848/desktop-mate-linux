@@ -28,6 +28,10 @@
 # Do not add the Linux section to the game's settings page.
 #DM_HOOK=0
 
+# Let the game show "Please update to the latest version" and quit when its own
+# build check fails, instead of ignoring it (#38).
+#DM_LAUNCH_GUARD=off
+
 # Installs from get.sh look for a new release once a day; off stops that.
 #DM_UPDATE=off
 

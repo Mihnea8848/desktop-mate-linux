@@ -8,7 +8,8 @@
  * game.conf for launch.sh, a per-character brightness slider to the
  * character settings, and custom characters (VRM models) to the character
  * menu. It also covers two Wine
- * differences the game runs into since version 1.17 (patch_user32).
+ * differences the game runs into since version 1.17 (patch_user32), and keeps
+ * the game from refusing to launch over its own build check (guard_launch).
  *
  * The game renames its il2cpp API exports and crashes callers outside
  * GameAssembly.dll and UnityPlayer.dll. il2cpp-map.txt (scripts/il2cpp-map.py)
@@ -18,7 +19,8 @@
  *
  * Debugging: write an element name (and optionally a depth) to
  * /dev/shm/ghost-bridge/dmhook.dump and the subtree is written to dmhook.log;
- * "*" dumps every UI document.
+ * "*" dumps every UI document, "@Namespace.Class" writes a class's fields and
+ * methods, and "?text" lists the classes whose name contains text.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -141,6 +143,18 @@ static char *(*il_type_get_name)(void *);
 static void *(*il_class_get_parent)(void *);
 static void (*il_field_set_value)(void *, void *, void *);
 
+/* introspection, for the dmhook.dump "@" and "?" requests */
+static void *(*il_class_get_fields)(void *, void **);
+static const char *(*il_field_get_name)(void *);
+static void *(*il_field_get_type)(void *);
+static void *(*il_method_get_return_type)(void *);
+static const char *(*il_class_get_namespace)(void *);
+static size_t (*il_image_get_class_count)(void *);
+static void *(*il_image_get_class)(void *, size_t);
+static uint32_t (*il_field_get_offset)(void *);
+static void (*il_field_static_get_value)(void *, void *);
+static uint32_t (*il_field_get_flags)(void *);
+
 static int resolve_api(void)
 {
 #define R(f) if (!(il_##f = api("il2cpp_" #f))) { logf_("missing il2cpp_" #f); return 0; }
@@ -150,6 +164,9 @@ static int resolve_api(void)
     R(string_chars) R(string_length) R(class_get_field_from_name) R(field_get_value)
     R(gchandle_new) R(gchandle_free) R(class_get_methods) R(method_get_name) R(method_get_param_count)
     R(method_get_param) R(type_get_name) R(class_get_parent) R(field_set_value)
+    R(class_get_fields) R(field_get_name) R(field_get_type) R(method_get_return_type)
+    R(class_get_namespace) R(image_get_class_count) R(image_get_class) R(field_get_offset)
+    R(field_static_get_value) R(field_get_flags)
 #undef R
     return 1;
 }
@@ -299,6 +316,101 @@ static void dump(void *e, int depth)
         for (int i = 0, c = unbox_int(invoke(ui.child_count, e, NULL)); i < c; ++i) dump(element_at(e, i), depth + 1);
 }
 
+/* Class introspection, for keeping up with the game's renamed classes.
+   "@Namespace.Class" in dmhook.dump writes its methods (with the native
+   address of each) and fields to the log; "?text" lists every class whose
+   name or namespace contains text. */
+static void dump_class(void *k)
+{
+    if (!k) {
+        logf_("dump: class not found");
+        return;
+    }
+    il_class_get_method_from_name(k, ".cctor", 0); /* makes il2cpp initialise the class */
+    void *parent = il_class_get_parent(k);
+    logf_("class %s.%s : %s", il_class_get_namespace(k), il_class_get_name(k),
+          parent ? il_class_get_name(parent) : "-");
+    void *iter = NULL, *f, *inst = NULL;
+    while ((f = il_class_get_fields(k, &iter))) {
+        void *t = il_field_get_type(f);
+        char *tn = t ? il_type_get_name(t) : NULL;
+        int stat = (il_field_get_flags(f) & 0x10) != 0;
+        char val[256] = "";
+        if (stat && tn && !strcmp(tn, "System.String")) {
+            void *sv = NULL;
+            il_field_static_get_value(f, &sv);
+            to_ascii(sv, val, sizeof val);
+        }
+        if (stat && !inst && tn) il_field_static_get_value(f, &inst);
+        logf_("  field %s%s %s @0x%x %s", stat ? "static " : "", tn ? tn : "?",
+              il_field_get_name(f), (unsigned)il_field_get_offset(f), val);
+    }
+    /* string fields of the first static instance, if the class keeps one */
+    if (inst) {
+        void *ik = il_object_get_class(inst);
+        if (ik == k) {
+            iter = NULL;
+            while ((f = il_class_get_fields(k, &iter))) {
+                void *t = il_field_get_type(f);
+                char *tn = t ? il_type_get_name(t) : NULL;
+                if (!tn || strcmp(tn, "System.String") || (il_field_get_flags(f) & 0x10)) continue;
+                void *sv = NULL;
+                char val[256];
+                il_field_get_value(inst, f, &sv);
+                to_ascii(sv, val, sizeof val);
+                logf_("  instance %s = \"%s\"", il_field_get_name(f), val);
+            }
+        }
+    }
+    iter = NULL;
+    void *m;
+    while ((m = il_class_get_methods(k, &iter))) {
+        char sig[768];
+        void *rt = il_method_get_return_type(m);
+        char *rn = rt ? il_type_get_name(rt) : NULL;
+        int o = snprintf(sig, sizeof sig, "  method %p %s %s(", *(void **)m, rn ? rn : "?",
+                         il_method_get_name(m));
+        uint32_t n = il_method_get_param_count(m);
+        for (uint32_t i = 0; i < n && o < (int)sizeof sig - 2; ++i) {
+            void *pt = il_method_get_param(m, i);
+            char *pn = pt ? il_type_get_name(pt) : NULL;
+            o += snprintf(sig + o, sizeof sig - o, "%s%s", i ? ", " : "", pn ? pn : "?");
+        }
+        snprintf(sig + o, sizeof sig - o, ")");
+        logf_("%s", sig);
+    }
+}
+
+static void list_classes(const char *text)
+{
+    size_t na = 0;
+    void **asms = il_domain_get_assemblies(il_domain_get(), &na);
+    for (size_t i = 0; i < na; ++i) {
+        void *img = il_assembly_get_image(asms[i]);
+        size_t n = il_image_get_class_count(img);
+        for (size_t j = 0; j < n; ++j) {
+            void *k = il_image_get_class(img, j);
+            const char *ns = k ? il_class_get_namespace(k) : NULL, *nm = k ? il_class_get_name(k) : NULL;
+            if (nm && ((ns && strstr(ns, text)) || strstr(nm, text)))
+                logf_("  %s.%s", ns ? ns : "", nm);
+        }
+    }
+}
+
+/* "@Namespace.Class": the namespace is everything before the last dot */
+static void dump_class_request(const char *full)
+{
+    char ns[192] = "", name[192];
+    const char *dot = strrchr(full, '.');
+    if (dot) {
+        snprintf(ns, sizeof ns, "%.*s", (int)(dot - full), full);
+        snprintf(name, sizeof name, "%s", dot + 1);
+    } else {
+        snprintf(name, sizeof name, "%s", full);
+    }
+    dump_class(find_class(ns, name));
+}
+
 static void dump_request(void)
 {
     char name[128];
@@ -309,6 +421,15 @@ static void dump_request(void)
     if (fscanf(f, "%d", &g_dump_depth) != 1) g_dump_depth = 12;
     fclose(f);
     DeleteFileA(DUMP_PATH);
+    if (ok && name[0] == '@') {
+        dump_class_request(name + 1);
+        return;
+    }
+    if (ok && name[0] == '?') {
+        logf_("classes matching %s", name + 1);
+        list_classes(name + 1);
+        return;
+    }
     if (ok && !strcmp(name, "*")) {
         int none = 0;
         void *args[] = { il_type_get_object(il_class_get_type(ui.document)), &none };
@@ -1979,10 +2100,150 @@ static void mods_tick(void)
     }
 }
 
+/* Test switch: with Z:\dev\shm\ghost-bridge\dmhook.badversion present, the
+   build identity the game validates is spoiled in memory, and the game then
+   refuses to launch. Reproduces issue #38 on a copy that is up to date, which
+   is the only way to test the launch guard below. */
+static void spoil_version(void)
+{
+    static int done;
+    if (done || GetFileAttributesA(RUN_DIR "dmhook.badversion") == INVALID_FILE_ATTRIBUTES) return;
+    void *k = find_class("", "BuildVersion");
+    void *f = k ? il_class_get_field_from_name(k, "_instance") : NULL;
+    void *inst = NULL;
+    if (f) il_field_static_get_value(f, &inst);
+    void *idf = inst ? il_class_get_field_from_name(k, "UniqueIdentifier") : NULL;
+    void *str = NULL;
+    if (idf) il_field_get_value(inst, idf, &str);
+    if (!str || il_string_length(str) < 4) return;
+    done = 1;
+    uint16_t *c = il_string_chars(str);
+    for (int i = 0; i < 4; ++i) c[i] = 'z';
+    char now[64];
+    to_ascii(str, now, sizeof now);
+    logf_("build identity spoiled: %s", now);
+}
+
+/* Launch refusal.
+ *
+ * The game checks its own build before it lets you use it: BuildValidator,
+ * next to the Authenticode and Steam client checks in the same folder. When a
+ * check fails it does not say which one: it loads one of its UsagePeriodExpired
+ * scenes, which shows "Please update to the latest version", and quits. Of the
+ * build's four scenes only Main (0) is the app; 1 and 2 are that dialog and 3
+ * is UnrecoverableError.
+ *
+ * People hit it with a copy Steam reports as up to date (#38), and there is
+ * nothing for a Linux user to update to, so drop the two dialog scenes: the
+ * game stays in Main and goes on running. UnrecoverableError is left alone, so
+ * the game can still report a real failure. DM_LAUNCH_GUARD=off turns this off.
+ *
+ * To check that it still works after a game update, create
+ * /dev/shm/ghost-bridge/dmhook.badversion, which spoils the build identity the
+ * game checks and makes it refuse to launch.
+ */
+static const char *const g_refusal[] = { "UsagePeriodExpired", "UsagePeriodExpiredVRMMate" };
+#define NREFUSAL ((int)(sizeof g_refusal / sizeof *g_refusal))
+
+static uint8_t *g_loadscene;
+static uint8_t g_loadscene_save[12];
+
+/* SceneManager.LoadSceneAsyncNameIndexInternal(string, int, LoadSceneParameters,
+   bool): the one entry both LoadScene and LoadSceneAsync go through. */
+typedef void *(*loadscene_fn)(void *name, int32_t index, int64_t params, int32_t sync, void *mi);
+static void *guard_loadscene(void *name, int32_t index, int64_t params, int32_t sync, void *mi);
+
+static void loadscene_patch(int on)
+{
+    DWORD old;
+    if (!g_loadscene || !VirtualProtect(g_loadscene, 12, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy(g_loadscene, g_loadscene_save, sizeof g_loadscene_save);
+    if (on) {
+        void *to = (void *)guard_loadscene;
+        g_loadscene[0] = 0x48;                      /* mov rax, to */
+        g_loadscene[1] = 0xb8;
+        memcpy(g_loadscene + 2, &to, sizeof to);
+        g_loadscene[10] = 0xff;                     /* jmp rax */
+        g_loadscene[11] = 0xe0;
+    }
+    VirtualProtect(g_loadscene, 12, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), g_loadscene, 12);
+}
+
+static void *guard_loadscene(void *name, int32_t index, int64_t params, int32_t sync, void *mi)
+{
+    char n[128] = "";
+    if (name) to_ascii(name, n, sizeof n);
+    for (int i = 0; i < NREFUSAL; ++i)
+        if (name ? !strcmp(n, g_refusal[i]) : index == i + 1) {
+            logf_("the game refused to launch (scene %d %s); ignored", index, n);
+            return NULL;
+        }
+    /* every other scene load goes through: they are rare and on this thread,
+       so unpatching around the call is enough and needs no trampoline */
+    loadscene_patch(0);
+    void *r = ((loadscene_fn)g_loadscene)(name, index, params, sync, mi);
+    loadscene_patch(1);
+    return r;
+}
+
+static void guard_launch(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    char off[8] = "";
+    GetEnvironmentVariableA("DM_LAUNCH_GUARD", off, sizeof off);
+    if (!strcmp(off, "off")) {
+        logf_("launch guard off");
+        return;
+    }
+    void *mgr = find_class("UnityEngine.SceneManagement", "SceneManager");
+    void *m = mgr ? il_class_get_method_from_name(mgr, "LoadSceneAsyncNameIndexInternal", 4) : NULL;
+    if (!m) {
+        logf_("launch guard: LoadSceneAsyncNameIndexInternal not found");
+        return;
+    }
+    g_loadscene = *(uint8_t **)m;
+    memcpy(g_loadscene_save, g_loadscene, sizeof g_loadscene_save);
+    loadscene_patch(1);
+    logf_("launch guard on");
+}
+
+/* Which scene the game is in: Main, or one of the three it switches to
+   instead when it refuses to run. */
+static void *g_scene_class, *g_scene_active, *g_scene_index, *g_scene_sname, *g_scene_count;
+static void scene_tick(void)
+{
+    static int last = -99, tried;
+    if (!tried) {
+        tried = 1;
+        void *mgr = find_class("UnityEngine.SceneManagement", "SceneManager");
+        g_scene_class = find_class("UnityEngine.SceneManagement", "Scene");
+        if (mgr && g_scene_class) {
+            g_scene_active = method(mgr, "GetActiveScene", 0);
+            g_scene_count = method(mgr, "get_sceneCount", 0);
+            g_scene_index = method(g_scene_class, "get_buildIndex", 0);
+            g_scene_sname = method(g_scene_class, "get_name", 0);
+        }
+    }
+    if (!g_scene_active || !g_scene_index) return;
+    void *boxed = invoke(g_scene_active, NULL, NULL);
+    if (!boxed) return;
+    void *scene = il_object_unbox(boxed);
+    int idx = unbox_int(invoke(g_scene_index, scene, NULL));
+    if (idx == last) return;
+    last = idx;
+    char n[96];
+    to_ascii(invoke(g_scene_sname, scene, NULL), n, sizeof n);
+    logf_("scene %d \"%s\", %d loaded", idx, n, unbox_int(invoke(g_scene_count, NULL, NULL)));
+}
+
 /* runs on the game's main thread */
 static void tick(void)
 {
     static int ready;
+    guard_launch();
     if (!ready) {
         ready = resolve_ui() ? 1 : -1;
         logf_("ui %s", ready > 0 ? "ready" : "not available, giving up");
@@ -1993,6 +2254,8 @@ static void tick(void)
     }
     if (ready < 0) return;
     dump_request();
+    spoil_version();
+    scene_tick();
     tick_bright();
     mods_tick();
     worn_tick();
