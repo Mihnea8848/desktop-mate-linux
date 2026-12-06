@@ -2,7 +2,12 @@
 
 Each section is also the text of the matching GitHub release.
 
-## Unreleased
+## v0.5.6-beta.1
+
+Pre-release: a fix for Desktop Mate 1.18 showing "Please update to the latest
+version" and closing on a copy Steam reports as up to date. I could not
+reproduce the reporter's own trigger here, only the screen it ends in, so the
+pacman repository and the daily update stay on v0.5.5 until it is confirmed.
 
 ### Fixed
 
