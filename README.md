@@ -51,6 +51,8 @@ they choose. This repository is for the Linux users.
 - Reacting to the cursor anywhere on the screen, also over native Wayland apps
 - Tray icon and its menu
 - "Launch at startup" from the game's settings
+- Starting even when the game's own build check refuses to launch it and asks
+  you to update a copy that is already current
 - A "Linux Patch Settings" section at the bottom of both tabs of the game's
   own settings page: brightness for each character under Character Settings,
   and a battery saver and switches for window sitting and smooth animation
@@ -205,6 +207,10 @@ Logs are in `/dev/shm/ghost-bridge/`: `launch.log` from the start script and
   noticed first, restart it.
 - Title bars of all windows disappear: a KWin window rule for the game was
   changed while it ran. Quit the game and do not add KWin rules for it.
+- "Please update to the latest version" and the game closes: the game's own
+  build check refused to launch it, even though Steam has the current build.
+  That screen is now ignored and the game keeps running; `dmhook.log` says
+  "the game refused to launch". Set `DM_LAUNCH_GUARD=off` to let it through.
 
 For a bug report, attach the output of `tools/report.sh`.
 

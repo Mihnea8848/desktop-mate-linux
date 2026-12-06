@@ -208,6 +208,10 @@ main() {
     # present straight into the window instead of copying each frame
     export WINE_LAYERED_OVERLAY_DIRECT="${DM_DIRECT:-1}"
 
+    # dmhook.dll drops the game's "please update to the latest version" screen
+    # (#38); off brings it back
+    [ -n "$DM_LAUNCH_GUARD" ] && export DM_LAUNCH_GUARD
+
     # the game limits itself to 60 FPS; DXVK's limiter costs CPU, so only use
     # it for a lower cap
     if [ -n "$DM_FPS" ] && [ "$DM_FPS" != 0 ]; then
