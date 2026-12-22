@@ -2,7 +2,7 @@
 
 Each section is also the text of the matching GitHub release.
 
-## v1.0.0
+## v0.6.0
 
 Custom characters are now characters of their own. Each VRM model has its own
 slot in the game's list, with its own place and size, instead of being laid over
