@@ -3128,7 +3128,7 @@ static void click_named(const char *file)
 static void mods_tick(void)
 {
     static DWORD last_files;
-    static int loaded;
+    static int loaded, asked;
     char picked[260] = "";
     if (!loaded) {
         mods_load();
@@ -3136,8 +3136,9 @@ static void mods_tick(void)
     }
     if (g_game.state != 1) return;
     /* launch.sh answers "Add a VRM model" with the copied file's name */
-    FILE *f = fopen(RUN_DIR "pick-vrm.done", "r");
+    FILE *f = asked ? fopen(RUN_DIR "pick-vrm.done", "r") : NULL;
     if (f) {
+        asked = 0;
         if (!fgets(picked, sizeof picked, f)) picked[0] = 0;
         fclose(f);
         DeleteFileA(RUN_DIR "pick-vrm.done");
@@ -3165,6 +3166,7 @@ static void mods_tick(void)
     if (g_add_card && toggled(g_add_card)) {
         set_toggle(g_add_card, 0);
         if ((f = fopen(RUN_DIR "pick-vrm", "w"))) fclose(f);
+        asked = 1;
         logf_("mods: asked for a file");
     }
 }
