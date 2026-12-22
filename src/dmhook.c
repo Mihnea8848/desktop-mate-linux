@@ -14,13 +14,16 @@
  * The game renames its il2cpp API exports and crashes callers outside
  * GameAssembly.dll and UnityPlayer.dll. il2cpp-map.txt (scripts/il2cpp-map.py)
  * gives the real names, and the caller check is widened to accept us. The game's
- * own classes are renamed too, so only Unity classes and the UI element names
- * from the game's layout files are used.
+ * own classes are renamed too, with every version. So Unity classes and the UI
+ * element names from the game's layout files are used, and the few classes of
+ * the game that are needed are found by what they look like (game_find).
  *
  * Debugging: write an element name (and optionally a depth) to
  * /dev/shm/ghost-bridge/dmhook.dump and the subtree is written to dmhook.log;
  * "*" dumps every UI document, "@Namespace.Class" writes a class's fields and
- * methods, and "?text" lists the classes whose name contains text.
+ * methods, "#Class" those of every class with that bare name, "?text" lists the
+ * classes whose name contains text, "$text" the fields and methods whose types
+ * do, and "!file.vrm" clicks that model in the character menu.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -331,6 +334,9 @@ static void dump_class(void *k)
     logf_("class %s.%s : %s", il_class_get_namespace(k), il_class_get_name(k),
           parent ? il_class_get_name(parent) : "-");
     void *iter = NULL, *f, *inst = NULL;
+    void *kt = il_class_get_type(k);
+    char *full = kt ? il_type_get_name(kt) : NULL;
+    if (!full) full = "";
     while ((f = il_class_get_fields(k, &iter))) {
         void *t = il_field_get_type(f);
         char *tn = t ? il_type_get_name(t) : NULL;
@@ -341,7 +347,9 @@ static void dump_class(void *k)
             il_field_static_get_value(f, &sv);
             to_ascii(sv, val, sizeof val);
         }
-        if (stat && !inst && tn) il_field_static_get_value(f, &inst);
+        /* only a field of the class's own type: a constant read into inst
+           would be taken for an object */
+        if (stat && !inst && !(il_field_get_flags(f) & 0x40) && tn && !strcmp(tn, full)) il_field_static_get_value(f, &inst);
         logf_("  field %s%s %s @0x%x %s", stat ? "static " : "", tn ? tn : "?",
               il_field_get_name(f), (unsigned)il_field_get_offset(f), val);
     }
@@ -411,6 +419,63 @@ static void dump_class_request(const char *full)
     dump_class(find_class(ns, name));
 }
 
+/* "#Name": a class by its bare name, which also finds nested ones such as the
+ * state machines of async methods ("#<LoadVrm>d__0") */
+static void dump_named(const char *name)
+{
+    size_t na = 0;
+    void **asms = il_domain_get_assemblies(il_domain_get(), &na);
+    for (size_t i = 0; i < na; ++i) {
+        void *img = il_assembly_get_image(asms[i]);
+        size_t n = il_image_get_class_count(img);
+        for (size_t j = 0; j < n; ++j) {
+            void *k = il_image_get_class(img, j);
+            const char *nm = k ? il_class_get_name(k) : NULL;
+            if (nm && !strcmp(nm, name)) dump_class(k);
+        }
+    }
+}
+
+/* "$Text": every field and method with Text in one of its types */
+static void list_uses(const char *text)
+{
+    size_t na = 0;
+    void **asms = il_domain_get_assemblies(il_domain_get(), &na);
+    for (size_t i = 0; i < na; ++i) {
+        void *img = il_assembly_get_image(asms[i]);
+        size_t n = il_image_get_class_count(img);
+        for (size_t j = 0; j < n; ++j) {
+            void *k = il_image_get_class(img, j), *iter = NULL, *x;
+            if (!k) continue;
+            const char *ns = il_class_get_namespace(k), *nm = il_class_get_name(k);
+            while ((x = il_class_get_fields(k, &iter))) {
+                void *type = il_field_get_type(x);
+                char *tn = type ? il_type_get_name(type) : NULL;
+                if (tn && strstr(tn, text))
+                    logf_("  %s.%s field %s %s @0x%x", ns, nm, tn, il_field_get_name(x), (unsigned)il_field_get_offset(x));
+            }
+            iter = NULL;
+            while ((x = il_class_get_methods(k, &iter))) {
+                void *type = il_method_get_return_type(x);
+                char *tn = type ? il_type_get_name(type) : NULL;
+                int hit = tn && strstr(tn, text);
+                char sig[768];
+                int o = snprintf(sig, sizeof sig, "%.200s %s(", tn ? tn : "?", il_method_get_name(x));
+                uint32_t np = il_method_get_param_count(x);
+                for (uint32_t q = 0; q < np && o < (int)sizeof sig - 210; ++q) {
+                    type = il_method_get_param(x, q);
+                    tn = type ? il_type_get_name(type) : NULL;
+                    hit |= tn && strstr(tn, text);
+                    o += snprintf(sig + o, sizeof sig - o, "%s%.200s", q ? ", " : "", tn ? tn : "?");
+                }
+                if (hit) logf_("  %s.%s method %s)", ns, nm, sig);
+            }
+        }
+    }
+}
+
+static void click_named(const char *file);
+
 static void dump_request(void)
 {
     char name[128];
@@ -423,6 +488,19 @@ static void dump_request(void)
     DeleteFileA(DUMP_PATH);
     if (ok && name[0] == '@') {
         dump_class_request(name + 1);
+        return;
+    }
+    if (ok && name[0] == '!') {
+        click_named(name + 1);
+        return;
+    }
+    if (ok && name[0] == '#') {
+        dump_named(name + 1);
+        return;
+    }
+    if (ok && name[0] == '$') {
+        logf_("uses of %s", name + 1);
+        list_uses(name + 1);
         return;
     }
     if (ok && name[0] == '?') {
@@ -516,6 +594,13 @@ static void style_enum(void *e, const char *prop, int v)
     style_set(e, prop, &x);
 }
 
+/* back to what the style sheet says */
+static void style_unset(void *e, const char *prop)
+{
+    struct { int32_t v, keyword; } x = { 0, 1 };
+    style_set(e, prop, &x);
+}
+
 static void label_style(void *label, float size, int bold, float alpha)
 {
     style_color(label, "color", 1, 1, 1, alpha);
@@ -523,31 +608,56 @@ static void label_style(void *label, float size, int bold, float alpha)
     style_enum(label, "unityFontStyleAndWeight", bold);
 }
 
-/* The game's checkboxes are per-toggle images with the caption baked in. Draw
- * a box that matches them and put a real label next to it. */
+/* like the pictures the game has for headings */
+static void add_title(void *parent, const char *text)
+{
+    void *l = new_element(ui.label, text, NULL, NULL);
+    label_style(l, 17, 0, 1);
+    style_color(l, "color", 0.76f, 0.76f, 0.76f, 1);
+    style_px(l, "letterSpacing", 1);
+    style_px(l, "marginTop", 8);
+    style_px(l, "marginBottom", 6);
+    add_child(parent, l);
+}
+
+static void add_note(void *parent, const char *text)
+{
+    void *l = new_element(ui.label, text, NULL, NULL);
+    label_style(l, 10, 0, 0.75f);
+    style_enum(l, "whiteSpace", 0);     /* Normal: wraps */
+    style_enum(l, "unityTextAlign", 4); /* MiddleCenter */
+    add_child(parent, l);
+}
+
 static void *add_toggle(void *parent, const char *name, const char *caption, int on)
 {
-    static const char *sides[] = { "Top", "Right", "Bottom", "Left" };
-    static const char *corners[] = { "TopLeft", "TopRight", "BottomRight", "BottomLeft" };
-    void *t = new_element(ui.toggle, NULL, "unity-base-field--no-label", name);
+    void *t = new_element(ui.toggle, NULL, "unity-base-field--no-label menu-checkbox", name);
     void *box = find_element(t, "unity-checkmark", 0);
     if (box) {
+        /* the game's unchecked box is part of a picture with its caption */
+        static const char *const corners[] = { "TopLeft", "TopRight", "BottomRight", "BottomLeft" };
         char n[64];
-        style_px(box, "width", 22);
-        style_px(box, "height", 22);
+        style_color(box, "backgroundColor", 1, 1, 1, 1);
         for (int i = 0; i < 4; ++i) {
-            snprintf(n, sizeof n, "border%sWidth", sides[i]);
-            style_float(box, n, 2.5f);
-            snprintf(n, sizeof n, "border%sColor", sides[i]);
-            style_color(box, n, 1, 1, 1, 1);
             snprintf(n, sizeof n, "border%sRadius", corners[i]);
-            style_px(box, n, 4);
+            style_px(box, n, 3);
         }
-        style_color(box, "backgroundColor", 0, 0, 0, 0);
-        style_color(box, "unityBackgroundImageTintColor", 1, 1, 1, 1);
+        /* or a long caption squeezes it */
+        style_px(invoke(ui.get_parent, box, NULL), "minWidth", 20);
+        style_px(invoke(ui.get_parent, box, NULL), "maxWidth", 20);
     }
-    void *label = new_element(ui.label, caption, "setting-version-label", NULL);
+    void *label = new_element(ui.label, caption, NULL, NULL);
+    label_style(label, 13, 0, 1);
     style_px(label, "marginLeft", 10);
+    style_px(label, "height", 24);
+    style_float(label, "flexShrink", 0);
+    style_enum(label, "unityTextAlign", 3); /* MiddleLeft */
+    style_enum(label, "whiteSpace", 1); /* NoWrap */
+    style_px(t, "height", 27);
+    style_px(t, "width", 176);
+    style_enum(t, "flexDirection", 2);  /* Row */
+    style_enum(t, "justifyContent", 0); /* FlexStart */
+    style_enum(t, "alignItems", 2);     /* Center */
     add_child(t, label);
     uint8_t v = (uint8_t)on;
     void *a[] = { &v };
@@ -631,13 +741,13 @@ static void apply_fps(void)
 static void build_section(void *common)
 {
     void *box = new_element(ui.element, NULL, "setting-section", "linux-section");
-    add_child(box, new_element(ui.label, "Linux Patch Settings", "setting-version-label", NULL));
+    add_title(box, "Linux Settings");
     for (int i = 0; i < NSETTINGS; ++i) {
         char name[32];
         snprintf(name, sizeof name, "linux-toggle-%d", i);
         g_toggles[i] = add_toggle(box, name, g_captions[i], g_conf[i]);
     }
-    add_child(box, new_element(ui.label, "The last two apply on the next start.", "setting-support-id-label", NULL));
+    add_note(box, "The last two apply on the next start.");
     add_child(box, new_element(ui.element, NULL, "setting-separator", NULL));
     add_child(common, box);
     il_gchandle_new(box, 0);
@@ -735,7 +845,7 @@ static void apply_bright(int find)
 static void show_bright(void)
 {
     char text[64];
-    snprintf(text, sizeof text, "Brightness %d%%", g_bright);
+    snprintf(text, sizeof text, "%d", g_bright);
     void *a[] = { il_string_new(text) };
     invoke(method(ui.label, "set_text", 1), g_bright_caption, a);
     float v = (float)g_bright;
@@ -743,15 +853,15 @@ static void show_bright(void)
     invoke(method(ui.slider, "SetValueWithoutNotify", 1), g_bright_slider, b);
 }
 
-/* the Linux Patch Settings section of Character Settings */
+/* the brightness slider of Character Settings */
 static void build_bright(void *individual)
 {
     void *box = new_element(ui.element, NULL, "setting-section", "linux-character-section");
-    add_child(box, new_element(ui.label, "Linux Patch Settings", "setting-version-label", NULL));
-    /* one caption with the value: the game's slider-row places its value label
-       over a centred caption */
-    g_bright_caption = new_element(ui.label, "Brightness", "setting-version-label", NULL);
-    add_child(box, g_bright_caption);
+    void *row = new_element(ui.element, NULL, "slider-row", NULL);
+    add_title(row, "Brightness");
+    g_bright_caption = new_element(ui.label, "", "slider-value", NULL);
+    add_child(row, g_bright_caption);
+    add_child(box, row);
     g_bright_slider = new_element(ui.slider, NULL, "unity-base-field--no-label menu-slider", "linux-brightness");
     float lo = BRIGHT_MIN, hi = BRIGHT_MAX;
     void *a[] = { &lo }, *b[] = { &hi };
@@ -846,28 +956,22 @@ static const struct { const char *preset; const char *shapes[6]; } g_face_map[] 
 #define FACE_KEYS (int)(sizeof g_face_map / sizeof g_face_map[0])
 static void *g_face_keys[FACE_KEYS];
 
-/* A VRM worn by one of the characters out. Her skeleton keeps running the
- * game's animation, IK and colliders; her meshes are hidden and the VRM
- * follows her pose and face. */
-#define MAX_WORN 6
-struct worn {
-    char character[128], file[260];
-    void *her, *task, *instance, *go, *src, *face_mesh, *face_expression;
-    int shapes[FACE_KEYS][6], nhidden, nhandles;
-    int waiting; /* loaded, hidden, until her model exists */
-    int leaving; /* she was dismissed; the VRM stays until she is gone */
+/* A custom character on the screen: a copy the game made of its prefab. Her
+ * face shows what the base's face does. */
+#define MAX_LIVE 6
+struct live {
+    char file[260];
+    void *instance, *her, *face_mesh, *face_expression;
+    int shapes[FACE_KEYS][6], found, nhandles, photographed, calm; /* calm: no expression */
     DWORD since;
-    struct { void *renderer; uint8_t enabled; } hidden[64];
-    uint32_t handles[256]; /* GC handles of everything above, freed with it */
+    uint32_t handles[8];
 };
-static struct worn g_worn[MAX_WORN];
-static int g_watching; /* worn VRMs waiting for her or just put on: tick fast */
-static void bring_out(const char *id);
-static int g_faces; /* worn VRMs with a face to drive */
+static struct live g_live[MAX_LIVE];
+static int g_faces; /* characters with a face to drive */
 
-static void *keep(struct worn *w, void *obj)
+static void *keep(struct live *w, void *obj)
 {
-    if (obj && w->nhandles < 256) w->handles[w->nhandles++] = il_gchandle_new(obj, 0);
+    if (obj && w->nhandles < 8) w->handles[w->nhandles++] = il_gchandle_new(obj, 0);
     return obj;
 }
 
@@ -887,111 +991,7 @@ static void destroy(void *obj)
     invoke(method(ui.object, "Destroy", 1), NULL, a);
 }
 
-static void set_field(void *obj, const char *name, void *value)
-{
-    void *f = il_class_get_field_from_name(il_object_get_class(obj), name);
-    if (f) il_field_set_value(obj, f, value);
-    else logf_("vrm: no field %s", name);
-}
-
-/* the humanoid Animators of the characters out, under /MascotRoot/VRMRoot,
- * not counting our VRMs */
-static int character_animators(void *out[], int max)
-{
-    /* asked several times per tick */
-    static void *cache[MAX_WORN + 2];
-    static int cached = -1;
-    static DWORD at;
-    if (cached >= 0 && GetTickCount() - at < 5) {
-        int n = cached < max ? cached : max;
-        memcpy(out, cache, sizeof cache[0] * n);
-        return n;
-    }
-    void *animator = find_class("UnityEngine", "Animator"), *component = find_class("UnityEngine", "Component");
-    void *transform = find_class("UnityEngine", "Transform");
-    int none = 0, n = 0;
-    void *args[] = { il_type_get_object(il_class_get_type(animator)), &none };
-    void *arr = invoke(ui.find_objects, NULL, args);
-    uintptr_t count = arr ? *(uintptr_t *)((char *)arr + 0x18) : 0;
-    for (uintptr_t i = 0; i < count && n < max; ++i) {
-        void *a = ((void **)((char *)arr + 0x20))[i];
-        void *human = invoke(method(animator, "get_isHuman", 0), a, NULL);
-        if (!human || !*(uint8_t *)il_object_unbox(human)) continue;
-        void *t = invoke(method(component, "get_transform", 0), a, NULL);
-        void *parent = t ? invoke(method(transform, "get_parent", 0), t, NULL) : NULL;
-        char name[64] = "";
-        if (parent) to_ascii(invoke(method(ui.object, "get_name", 0), parent, NULL), name, sizeof name);
-        if (strcmp(name, "VRMRoot")) continue;
-        void *go = invoke(method(component, "get_gameObject", 0), a, NULL);
-        int ours = 0;
-        for (int w = 0; w < MAX_WORN; ++w) ours |= g_worn[w].go == go;
-        if (!ours) out[n++] = a;
-    }
-    if (max >= MAX_WORN + 2) {
-        memcpy(cache, out, sizeof cache[0] * n);
-        cached = n;
-        at = GetTickCount();
-    }
-    return n;
-}
-
-/* letters only, lower case: "Cha_TurumakiMaki" -> "chaturumakimaki" */
-static void letters(const char *in, char *out, int size)
-{
-    int o = 0;
-    for (; *in && o < size - 1; ++in)
-        if (isalpha((unsigned char)*in)) out[o++] = (char)tolower((unsigned char)*in);
-    out[o] = 0;
-}
-
-/* How alike two names are, 0..1: the longest common subsequence over the
- * longer name ("tsurumakimaki", "turumakimaki"), or the longest common run
- * over the shorter one when it has 4 letters or more ("miyamaimoca", "moca") */
-static float alike(const char *a, const char *b)
-{
-    int la = (int)strlen(a), lb = (int)strlen(b), seq[65][65] = { { 0 } }, run[65][65] = { { 0 } }, longest = 0;
-    if (!la || !lb || la > 64 || lb > 64) return 0;
-    for (int i = 1; i <= la; ++i)
-        for (int j = 1; j <= lb; ++j) {
-            int same = a[i - 1] == b[j - 1];
-            seq[i][j] = same ? seq[i - 1][j - 1] + 1 : seq[i - 1][j] > seq[i][j - 1] ? seq[i - 1][j] : seq[i][j - 1];
-            run[i][j] = same ? run[i - 1][j - 1] + 1 : 0;
-            if (run[i][j] > longest) longest = run[i][j];
-        }
-    int lo = la < lb ? la : lb, hi = la < lb ? lb : la;
-    float by_seq = (float)seq[la][lb] / (float)hi, by_run = lo >= 4 ? (float)longest / (float)lo : 0;
-    return by_seq > by_run ? by_seq : by_run;
-}
-
-/* Her Animator. Its controller is named after her, but not exactly like the
- * game's id: "Cha_IA_Animator" for "Release/1stPLACE_IA", "Cha_TurumakiMaki"
- * for "Release/AHS_TsurumakiMaki". The closest name wins, if close enough. */
-static void *find_animator_for(const char *id)
-{
-    void *as[MAX_WORN + 2], *animator = find_class("UnityEngine", "Animator"), *best = NULL;
-    int n = character_animators(as, MAX_WORN + 2);
-    const char *tail = strrchr(id, '/');
-    tail = tail ? tail + 1 : id;
-    char want[96];
-    letters(strchr(tail, '_') ? strchr(tail, '_') + 1 : tail, want, sizeof want);
-    float best_score = 0.75f;
-    for (int i = 0; i < n; ++i) {
-        void *c = invoke(method(animator, "get_runtimeAnimatorController", 0), as[i], NULL);
-        char ctl[96] = "", name[96];
-        if (c) to_ascii(invoke(method(ui.object, "get_name", 0), c, NULL), ctl, sizeof ctl);
-        char *core = strncmp(ctl, "Cha_", 4) ? ctl : ctl + 4, *end = strstr(core, "_Animator");
-        if (end) *end = 0;
-        letters(core, name, sizeof name);
-        float score = alike(want, name);
-        if (score > best_score) {
-            best_score = score;
-            best = as[i];
-        }
-    }
-    return best;
-}
-
-static void face_setup(struct worn *w)
+static void face_setup(struct live *w)
 {
     void *smr = find_class("UnityEngine", "SkinnedMeshRenderer"), *mesh_class = find_class("UnityEngine", "Mesh");
     void *rs = children_of_type(w->her, smr), *mesh = NULL;
@@ -1008,9 +1008,9 @@ static void face_setup(struct worn *w)
     void *keys = find_class("UniVRM10", "ExpressionKey");
     void *runtime = invoke(method(vrm_instance, "get_Runtime", 0), w->instance, NULL);
     w->face_expression = runtime ? invoke(method(runtime_class, "get_Expression", 0), runtime, NULL) : NULL;
-    if (!mesh || !w->face_expression || !keys) {
-        logf_("face: mesh %p, expression %p", mesh, w->face_expression);
-        w->face_mesh = NULL;
+    if (!w->face_expression || !keys) {
+        logf_("face: no expressions");
+        w->face_expression = NULL;
         return;
     }
     keep(w, w->face_mesh);
@@ -1021,12 +1021,13 @@ static void face_setup(struct worn *w)
             il_gchandle_new(g_face_keys[k], 0);
         for (int j = 0; j < 6; ++j) {
             w->shapes[k][j] = -1;
-            if (!g_face_map[k].shapes[j]) continue;
+            if (!mesh || !g_face_map[k].shapes[j]) continue;
             void *a[] = { il_string_new(g_face_map[k].shapes[j]) };
             w->shapes[k][j] = unbox_int(invoke(method(mesh_class, "GetBlendShapeIndex", 1), mesh, a));
             found += w->shapes[k][j] >= 0;
         }
     }
+    w->found = found;
     logf_("face: mirroring %d of her blendshapes onto %d expressions", found, FACE_KEYS);
 }
 
@@ -1038,13 +1039,18 @@ static void face_tick(void)
     if (!get_weight) get_weight = method(smr, "GetBlendShapeWeight", 1);
     if (!set_weight) set_weight = method(expr, "SetWeight", 2);
     g_faces = 0;
-    for (int n = 0; n < MAX_WORN; ++n) {
-        struct worn *w = &g_worn[n];
-        if (!w->face_mesh || !alive(w->face_mesh)) continue;
+    for (int n = 0; n < MAX_LIVE; ++n) {
+        struct live *w = &g_live[n];
+        if (!w->face_expression || !alive(w->instance) || (w->found && !alive(w->face_mesh))) continue;
         g_faces++;
-        for (int k = 0; k < FACE_KEYS; ++k) {
+        w->calm = 1;
+        /* A base with shapes of other names tells us nothing: just blink. The
+           first two keys are the eyes. */
+        DWORD phase = (GetTickCount() + 1700u * n) % 9100u;
+        int shut = !w->found && (phase < 130 || (phase > 3900 && phase < 4030));
+        for (int k = 0; k < (w->found ? FACE_KEYS : 2); ++k) {
             if (!g_face_keys[k]) continue;
-            float v = 0;
+            float v = (float)shut;
             for (int j = 0; j < 6; ++j) {
                 int i = w->shapes[k][j];
                 if (i < 0) continue;
@@ -1054,6 +1060,7 @@ static void face_tick(void)
                 if (s > v) v = s;
             }
             if (v > 1) v = 1;
+            if (v > 0.15f) w->calm = 0;
             void *b[] = { il_object_unbox(g_face_keys[k]), &v };
             invoke(set_weight, w->face_expression, b);
         }
@@ -1134,144 +1141,13 @@ static void *game_mtoon(void)
     return found;
 }
 
-/* puts w->instance where her model is and hands it her pose */
-static void vrm_attach(struct worn *w)
-{
-    void *component = find_class("UnityEngine", "Component"), *transform = find_class("UnityEngine", "Transform");
-    void *go_class = find_class("UnityEngine", "GameObject"), *renderer = find_class("UnityEngine", "Renderer");
-    void *animator = find_class("UnityEngine", "Animator"), *material = find_class("UnityEngine", "Material");
-    void *pose = find_class("UniHumanoid", "HumanPoseTransfer");
-    void *ot = invoke(method(component, "get_transform", 0), w->her, NULL);
-    void *og = invoke(method(component, "get_gameObject", 0), w->her, NULL);
-    void *vt = invoke(method(component, "get_transform", 0), w->instance, NULL);
-    w->go = keep(w, invoke(method(component, "get_gameObject", 0), w->instance, NULL));
-    if (!pose || !ot || !vt || !w->go) return;
-
-    /* same parent and local placement as her model */
-    void *parent = invoke(method(transform, "get_parent", 0), ot, NULL);
-    uint8_t world = 0;
-    void *sp[] = { parent, &world };
-    invoke(method(transform, "SetParent", 2), vt, sp);
-    const char *props[][2] = { { "get_localPosition", "set_localPosition" }, { "get_localRotation", "set_localRotation" },
-                               { "get_localScale", "set_localScale" } };
-    float scale[3] = { 1, 1, 1 };
-    for (int i = 0; i < 3; ++i) {
-        void *v = invoke(method(transform, props[i][0], 0), ot, NULL);
-        if (!v) continue;
-        float *q = il_object_unbox(v);
-        if (i == 1) {
-            /* VRM 1.0 models face +Z, the game's characters the other way: q * 180 degrees about Y */
-            float x = q[0], y = q[1], z = q[2], s = q[3];
-            q[0] = -z;
-            q[1] = s;
-            q[2] = x;
-            q[3] = -y;
-        }
-        if (i == 2) memcpy(scale, q, sizeof scale);
-        void *a[] = { q };
-        invoke(method(transform, props[i][1], 1), vt, a);
-    }
-
-    /* same hip height as hers, so sitting on a window lines up; humanScale is
-     * the hip height of the avatar's rest pose */
-    static const char *const tsig[] = { "System.Type" };
-    void *ta[] = { il_type_get_object(il_class_get_type(animator)) };
-    void *va = invoke(method_typed(component, "GetComponent", 1, tsig), w->instance, ta);
-    void *hs = invoke(method(animator, "get_humanScale", 0), w->her, NULL);
-    void *vs = va ? invoke(method(animator, "get_humanScale", 0), va, NULL) : NULL;
-    float hers = hs ? *(float *)il_object_unbox(hs) : 0, ours = vs ? *(float *)il_object_unbox(vs) : 0;
-    if (hers > 0 && ours > 0) {
-        for (int i = 0; i < 3; ++i) scale[i] *= hers / ours;
-        void *a[] = { scale };
-        invoke(method(transform, "set_localScale", 1), vt, a);
-    }
-
-    /* her meshes are on the layer the character camera draws; use it for ours */
-    void *rs = children_of_type(w->her, renderer);
-    uintptr_t nr = rs ? *(uintptr_t *)((char *)rs + 0x18) : 0;
-    int layer = 0, cast = 1;
-    if (nr) {
-        void *r0 = ((void **)((char *)rs + 0x20))[0];
-        layer = unbox_int(invoke(method(go_class, "get_layer", 0), invoke(method(component, "get_gameObject", 0), r0, NULL), NULL));
-        void *c = invoke(method(renderer, "get_shadowCastingMode", 0), r0, NULL);
-        if (c) cast = *(int32_t *)il_object_unbox(c);
-    }
-    void *ts = children_of_type(w->instance, transform);
-    uintptr_t nt = ts ? *(uintptr_t *)((char *)ts + 0x18) : 0;
-    for (uintptr_t i = 0; i < nt; ++i) {
-        void *a[] = { &layer };
-        invoke(method(go_class, "set_layer", 1), invoke(method(component, "get_gameObject", 0), ((void **)((char *)ts + 0x20))[i], NULL), a);
-    }
-
-    /* the game's MToon with shading like hers; shadows like hers too: the
-     * game's characters receive no real-time shadows, so a lying VRM had its
-     * face darkened by its own hair */
-    void *mtoon = game_mtoon();
-    void *vrs = children_of_type(w->instance, renderer);
-    uintptr_t nv = vrs ? *(uintptr_t *)((char *)vrs + 0x18) : 0;
-    uint8_t receive = 0;
-    for (uintptr_t i = 0; i < nv; ++i) {
-        void *r = ((void **)((char *)vrs + 0x20))[i];
-        void *a[] = { &receive }, *b[] = { &cast };
-        invoke(method(renderer, "set_receiveShadows", 1), r, a);
-        invoke(method(renderer, "set_shadowCastingMode", 1), r, b);
-        void *mats = mtoon ? invoke(method(renderer, "get_sharedMaterials", 0), r, NULL) : NULL;
-        uintptr_t nm = mats ? *(uintptr_t *)((char *)mats + 0x18) : 0;
-        for (uintptr_t j = 0; j < nm; ++j) {
-            void *m = ((void **)((char *)mats + 0x20))[j];
-            int queue = unbox_int(invoke(method(material, "get_renderQueue", 0), m, NULL));
-            void *sa[] = { mtoon }, *qa[] = { &queue };
-            invoke(method(material, "set_shader", 1), m, sa);
-            invoke(method(material, "set_renderQueue", 1), m, qa);
-            vrm_game_look(m);
-        }
-        /* loaded hidden; shown together with hiding her */
-        uint8_t on = 1;
-        void *ea[] = { &on };
-        invoke(method(renderer, "set_enabled", 1), r, ea);
-    }
-
-    /* hide her meshes; her skeleton keeps running the game's animation */
-    uint8_t off = 0;
-    w->nhidden = 0;
-    for (uintptr_t i = 0; i < nr; ++i) {
-        void *r = ((void **)((char *)rs + 0x20))[i];
-        void *was = invoke(method(renderer, "get_enabled", 0), r, NULL);
-        if (w->nhidden < 64) {
-            w->hidden[w->nhidden].renderer = keep(w, r);
-            w->hidden[w->nhidden++].enabled = was ? *(uint8_t *)il_object_unbox(was) : 1;
-        }
-        void *a[] = { &off };
-        invoke(method(renderer, "set_enabled", 1), r, a);
-    }
-
-    /* her pose -> the VRM, every frame */
-    void *add = method_typed(go_class, "AddComponent", 1, tsig);
-    void *pa[] = { il_type_get_object(il_class_get_type(pose)) };
-    w->src = keep(w, invoke(add, og, pa));
-    void *dst = keep(w, invoke(add, w->go, pa));
-    if (!w->src || !dst) {
-        logf_("vrm: AddComponent failed (%p, %p)", w->src, dst);
-        return;
-    }
-    int from_transfer = 1; /* HumanPoseTransferSourceType: None, HumanPoseTransfer, HumanPoseClip */
-    set_field(dst, "Source", w->src); /* reference fields take the object itself */
-    set_field(dst, "SourceType", &from_transfer);
-    face_setup(w);
-    w->since = GetTickCount();
-    logf_("vrm: %s on %s, hip height %.3f (hers %.3f), %lu meshes hidden", w->file, w->character, ours, hers,
-          (unsigned long)nr);
-}
-
-/* Mods: custom characters. Every .vrm in the characters folder is a mod with
- * a name and a base character, whose animations and voice it uses. A mod
- * that is on is worn by its base character whenever that character is out,
- * so it works with Multi-Character too. Saved in characters.conf as
- * "<file>\t<name>\t<base>\t<on>" lines. */
+/* Every .vrm in the characters folder is a custom character with a name and a
+ * base, the official character whose animations and voice it uses. Saved in
+ * characters.conf as "<file>\t<name>\t<base>\t<on>" lines. */
 #define MAX_MODS 32
 struct mod {
     char file[260], name[128], base[128];
-    int on, calling; /* calling: turned on while her character is not out */
+    int on; /* out when the game last saved */
 };
 static struct mod g_mods[MAX_MODS];
 static int g_nmods;
@@ -1509,172 +1385,1216 @@ static int mods_sync(void)
     return 1;
 }
 
-static struct mod *mod_on_for(const char *id)
+/* The game's character system. Its classes are renamed on every build, so they
+ * are found by their shape:
+ *
+ *   info     interface: id, banner texture, release schedule. One per entry of
+ *            the character menu.
+ *   content  interface: Instantiate(Transform). A loaded character: its prefab
+ *            and the asset bundle it came from.
+ *   list     the infos the menu shows, an ObservableList: the menu follows it.
+ *   cache    content by info, with a count of its users. A character in it is
+ *            not loaded from disk; at zero users she and her bundle go.
+ *   loader   interface: can this info be loaded, and load it.
+ *
+ * The objects come from the dependency container of MainLifetimeScope, one of
+ * the few names the game keeps. */
+static struct {
+    int state; /* 0 not looked for, 1 ready, -1 missing */
+    void *list, *cache, *loaders;
+    char info_id[16], info_banner[16], cache_get[16], cache_add[16], cache_ref[16], can_load[16], load[16];
+} g_game;
+
+static const char *type_name(void *type)
 {
-    for (int i = 0; i < g_nmods; ++i)
-        if (g_mods[i].on && !strcmp(g_mods[i].base, id)) return &g_mods[i];
+    const char *n = type ? il_type_get_name(type) : NULL;
+    return n ? n : "";
+}
+
+static const char *param_name(void *m, uint32_t i)
+{
+    return i < il_method_get_param_count(m) ? type_name(il_method_get_param(m, i)) : "";
+}
+
+/* calls the method an object has for an interface method's name */
+static void *call(void *obj, const char *name, int argc, void **args)
+{
+    return obj ? invoke(method(il_object_get_class(obj), name, argc), obj, args) : NULL;
+}
+
+static void *resolve_type(void *container, void *klass)
+{
+    static const char *const sig[] = { "System.Type" };
+    if (!container || !klass) return NULL;
+    void *a[] = { il_type_get_object(il_class_get_type(klass)) };
+    return invoke(method_typed(il_object_get_class(container), "Resolve", 1, sig), container, a);
+}
+
+static int guard_saves(void *store, const char *save);
+static char g_out[16][200]; /* who is out, as of the last save */
+static int g_nout;
+
+static void game_find(void)
+{
+    void *scope = find_class("", "MainLifetimeScope");
+    int none = 0;
+    if (!scope) {
+        g_game.state = -1;
+        logf_("game: MainLifetimeScope not found");
+        return;
+    }
+    void *fa[] = { il_type_get_object(il_class_get_type(scope)), &none };
+    void *scopes = invoke(ui.find_objects, NULL, fa);
+    if (!scopes || !*(uintptr_t *)((char *)scopes + 0x18)) return; /* not up yet */
+    void *container = invoke(method(scope, "get_Container", 0), ((void **)((char *)scopes + 0x20))[0], NULL);
+    if (!container) return;
+    g_game.state = -1;
+
+    size_t na = 0;
+    void **asms = il_domain_get_assemblies(il_domain_get(), &na);
+    DWORD t0 = GetTickCount();
+    char info[64] = "", content[64] = "", want[160], ref[72];
+    char save[16] = "";
+    void *provider = NULL, *cache = NULL, *loaders = NULL, *store = NULL;
+    /* the first pass finds the interfaces, the second what is made of them */
+    for (size_t i = 0; i < 2 * na; ++i) {
+        int pass = i >= na;
+        if (pass && (!info[0] || !content[0])) break;
+        void *img = il_assembly_get_image(asms[i % na]);
+        size_t n = il_image_get_class_count(img);
+        for (size_t j = 0; j < n; ++j) {
+            void *k = il_image_get_class(img, j), *iter = NULL, *m;
+            /* all of them are in the global namespace */
+            if (!k || il_class_get_namespace(k)[0]) continue;
+            int iface = !il_class_get_parent(k), nm = 0, id = 0, tex = 0, inst = 0;
+            const char *kn = type_name(il_class_get_type(k));
+            if (!pass) {
+                char idn[16] = "", texn[16] = "";
+                if (!iface || strlen(kn) >= sizeof info) continue;
+                while ((m = il_class_get_methods(k, &iter))) {
+                    const char *r = type_name(il_method_get_return_type(m));
+                    ++nm;
+                    if (!il_method_get_param_count(m) && !strcmp(r, "System.String")) ++id, snprintf(idn, sizeof idn, "%s", il_method_get_name(m));
+                    if (!il_method_get_param_count(m) && !strcmp(r, "UnityEngine.Texture2D")) ++tex, snprintf(texn, sizeof texn, "%s", il_method_get_name(m));
+                    if (!strcmp(param_name(m, 0), "UnityEngine.Transform") && strstr(r, "UniTask<UnityEngine.GameObject>")) ++inst;
+                }
+                if (nm == 3 && id == 1 && tex == 1) {
+                    snprintf(info, sizeof info, "%s", kn);
+                    snprintf(g_game.info_id, sizeof g_game.info_id, "%s", idn);
+                    snprintf(g_game.info_banner, sizeof g_game.info_banner, "%s", texn);
+                }
+                if (nm == 1 && inst) snprintf(content, sizeof content, "%s", kn);
+                continue;
+            }
+            if (iface && !store) {
+                while ((m = il_class_get_methods(k, &iter)))
+                    if (il_method_get_param_count(m) == 1 && !strcmp(param_name(m, 0), "App.Domain.Settings.SlotSetting[]")) {
+                        store = k;
+                        snprintf(save, sizeof save, "%s", il_method_get_name(m));
+                    }
+                iter = NULL;
+            }
+            char get[16] = "", add[16] = "", take[16] = "", can[16] = "", load[16] = "";
+            snprintf(ref, sizeof ref, "%s&", content);
+            while ((m = il_class_get_methods(k, &iter))) {
+                const char *r = type_name(il_method_get_return_type(m)), *mn = il_method_get_name(m);
+                uint32_t np = il_method_get_param_count(m);
+                snprintf(want, sizeof want, "ObservableCollections.IReadOnlyObservableList<%s>", info);
+                if (!iface && !np && !strcmp(r, want)) {
+                    /* the one that merges the providers: built from all of them */
+                    void *ctor = il_class_get_method_from_name(k, ".ctor", 1);
+                    if (ctor && strstr(param_name(ctor, 0), "IEnumerable<")) provider = k;
+                }
+                if (strcmp(param_name(m, 0), info)) continue;
+                snprintf(want, sizeof want, "Cysharp.Threading.Tasks.UniTask<%s>", content);
+                if (np == 2 && !strcmp(param_name(m, 1), ref)) snprintf(get, sizeof get, "%s", mn);
+                if (np == 2 && !strcmp(param_name(m, 1), content)) snprintf(add, sizeof add, "%s", mn);
+                if (np == 1 && !strcmp(r, content)) snprintf(take, sizeof take, "%s", mn);
+                if (np == 1 && strcmp(r, "System.Boolean") && strcmp(r, content) && !strstr(r, "UniTask")) snprintf(can, sizeof can, "%s", mn);
+                if (np == 2 && !strcmp(r, want)) snprintf(load, sizeof load, "%s", mn);
+            }
+            if (iface && get[0] && add[0] && take[0]) {
+                cache = k;
+                strcpy(g_game.cache_get, get);
+                strcpy(g_game.cache_add, add);
+                strcpy(g_game.cache_ref, take);
+            }
+            if (iface && can[0] && load[0]) {
+                strcpy(g_game.can_load, can);
+                strcpy(g_game.load, load);
+            }
+            if (!iface && can[0] && load[0]) {
+                /* the one that asks the others keeps them in an array */
+                void *fi = NULL, *f = il_class_get_fields(k, &fi);
+                const char *fn = f ? type_name(il_field_get_type(f)) : "";
+                if (strlen(fn) > 2 && !strcmp(fn + strlen(fn) - 2, "[]")) loaders = k;
+            }
+        }
+    }
+    logf_("game: info %s, content %s, list %p, cache %p, loaders %p, load %s, %lu ms", info, content, provider, cache,
+          loaders, g_game.load, (unsigned long)(GetTickCount() - t0));
+    if (!provider || !cache || !loaders || !store || !g_game.load[0]) return;
+    void *merged = resolve_type(container, provider), *all = resolve_type(container, loaders);
+    g_game.cache = resolve_type(container, cache);
+    void *iter = NULL, *f;
+    snprintf(want, sizeof want, "ObservableCollections.IReadOnlyObservableList<%s>", info);
+    while (merged && (f = il_class_get_fields(provider, &iter)))
+        if (!strcmp(type_name(il_field_get_type(f)), want)) il_field_get_value(merged, f, &g_game.list);
+    iter = NULL;
+    f = il_class_get_fields(loaders, &iter);
+    if (all && f) il_field_get_value(all, f, &g_game.loaders);
+    if (!g_game.list || !g_game.cache || !g_game.loaders) {
+        logf_("game: container gave list %p, cache %p, loaders %p", g_game.list, g_game.cache, g_game.loaders);
+        return;
+    }
+    /* those restored before now */
+    void *prefs = find_class("UnityEngine", "PlayerPrefs"), *ca[] = { il_string_new("CharacterCount"), &none };
+    int out = unbox_int(invoke(method(prefs, "GetInt", 2), NULL, ca));
+    for (g_nout = 0; g_nout < out && g_nout < 16; ++g_nout) {
+        char key[40];
+        snprintf(key, sizeof key, "CharacterSlot/%d", g_nout);
+        void *a[] = { il_string_new(key) };
+        to_ascii(invoke(method(prefs, "GetString", 1), NULL, a), g_out[g_nout], sizeof g_out[0]);
+    }
+    /* without this a custom character's id would end up in the saved slots */
+    if (!guard_saves(resolve_type(container, store), save)) return;
+    il_gchandle_new(g_game.list, 0);
+    il_gchandle_new(g_game.cache, 0);
+    il_gchandle_new(g_game.loaders, 0);
+    g_game.state = 1;
+}
+
+/* 0 when a loader can load it (or it is loaded), else the lowest reason why not */
+static int game_can_load(void *info, void **by)
+{
+    uintptr_t n = *(uintptr_t *)((char *)g_game.loaders + 0x18);
+    int best = 99;
+    for (uintptr_t i = 0; i < n; ++i) {
+        void *l = ((void **)((char *)g_game.loaders + 0x20))[i], *a[] = { info };
+        int v = unbox_int(call(l, g_game.can_load, 1, a));
+        if (v < best) {
+            best = v;
+            if (by) *by = l;
+        }
+    }
+    return best;
+}
+
+static void info_id(void *info, char *out, int size)
+{
+    to_ascii(call(info, g_game.info_id, 0, NULL), out, size);
+}
+
+static void copy_into(void *c, void *o)
+{
+    void *k = il_object_get_class(o), *iter = NULL, *f;
+    while ((f = il_class_get_fields(k, &iter))) {
+        if (il_field_get_flags(f) & 0x10) continue;
+        uint64_t v[4] = { 0 };
+        il_field_get_value(o, f, v);
+        const char *tn = type_name(il_field_get_type(f));
+        int value = !strncmp(tn, "System.", 7) && strcmp(tn, "System.String") && !strstr(tn, "[]");
+        il_field_set_value(c, f, value ? (void *)v : (void *)v[0]);
+    }
+}
+
+static void *array_item(void *arr, uintptr_t i)
+{
+    return ((void **)((char *)arr + 0x20))[i];
+}
+
+static uintptr_t array_len(void *arr)
+{
+    return arr ? *(uintptr_t *)((char *)arr + 0x18) : 0;
+}
+
+/* the info with this id, for example "Release/miku" */
+static void *game_info(const char *id)
+{
+    void *k = il_object_get_class(g_game.list);
+    int n = unbox_int(invoke(method(k, "get_Count", 0), g_game.list, NULL));
+    for (int i = 0; i < n; ++i) {
+        void *a[] = { &i }, *x = invoke(method(k, "get_Item", 1), g_game.list, a);
+        char name[256];
+        info_id(x, name, sizeof name);
+        if (!strcmp(name, id)) return x;
+    }
     return NULL;
 }
 
-/* The game's saved slots (CharacterSlot/N) go stale when a character is
- * dismissed; the scene is what counts. */
-static int is_out(const char *id)
+static void *cached_content(void *info)
 {
-    return find_animator_for(id) != NULL;
+    void *content = NULL, *a[] = { info, &content };
+    void *hit = call(g_game.cache, g_game.cache_get, 2, a);
+    return hit && *(uint8_t *)il_object_unbox(hit) ? content : NULL;
 }
 
-/* Worn VRMs follow the mods that are on and the characters out. One load runs
- * at a time; UniVRM loads on the main thread in steps. */
-static void worn_free(struct worn *w)
+/* the first field of the given type */
+static void *field_typed(void *obj, const char *type)
 {
-    destroy(w->go);
-    destroy(w->src);
-    void *renderer = find_class("UnityEngine", "Renderer");
-    for (int i = 0; i < w->nhidden; ++i) {
-        if (!alive(w->hidden[i].renderer)) continue;
-        void *a[] = { &w->hidden[i].enabled };
-        invoke(method(renderer, "set_enabled", 1), w->hidden[i].renderer, a);
+    void *iter = NULL, *f, *v = NULL;
+    while ((f = il_class_get_fields(il_object_get_class(obj), &iter)))
+        if (!strcmp(type_name(il_field_get_type(f)), type)) {
+            il_field_get_value(obj, f, &v);
+            return v;
+        }
+    return NULL;
+}
+
+/* A custom character of its own. The VRM is not laid over somebody: it becomes
+ * an entry of the game's character list, with its own slot, place, size and
+ * settings. What it needs from an official character (the base) is what a VRM
+ * file does not have: animations, voice, and the CharaData that names them.
+ *
+ *   1. The base is loaded with the game's own loader, which also checks that
+ *      it may be used, and never shown.
+ *   2. The VRM is loaded with the game's UniVRM.
+ *   3. A copy of the base's prefab gets the VRM's skeleton, meshes and avatar.
+ *      The base's Animator stays, because the setter for its controller was
+ *      stripped from the game; with the new avatar it moves the VRM's bones.
+ *      The colliders for dragging, stroking and sitting move over too.
+ *   4. The prefab goes into the game's cache and a copy of the base's info,
+ *      with its own id and banner, into the game's list.
+ *
+ * The loader finds the bundle by the id, so the id is a path that leads to the
+ * base's file: "<model>/../<base>". */
+enum { OWN_IDLE, OWN_BASE, OWN_MODEL, OWN_READY, OWN_FAILED };
+struct own {
+    char file[260], base[128], error[160], banner[64];
+    int state, wanted; /* wanted: bring it out once it is ready */
+    DWORD since;       /* ready, or last clicked */
+    int tries;
+    void *info, *task, *prefab, *texture;
+    int gone;    /* its file was deleted */
+    int standin; /* its base came back in its place and has to go */
+};
+static struct own g_own[MAX_MODS];
+
+/* A base in use. We count as one of its users in the game's cache, so it stays
+ * loaded when the character herself leaves. */
+struct pin {
+    char id[128];
+    void *info, *box, *content, *prefab;
+    int failed;
+    DWORD since;
+};
+static struct pin g_pins[MAX_MODS];
+
+static void *hold(void *obj)
+{
+    if (obj) il_gchandle_new(obj, 0);
+    return obj;
+}
+
+static void *class_object(void *klass)
+{
+    return klass ? il_type_get_object(il_class_get_type(klass)) : NULL;
+}
+
+static void *transform_of(void *comp)
+{
+    return invoke(method(find_class("UnityEngine", "Component"), "get_transform", 0), comp, NULL);
+}
+
+static void *object_of(void *comp)
+{
+    return invoke(method(find_class("UnityEngine", "Component"), "get_gameObject", 0), comp, NULL);
+}
+
+static void *get_component(void *go, void *klass)
+{
+    static const char *const sig[] = { "System.Type" };
+    void *a[] = { class_object(klass) };
+    return klass ? invoke(method_typed(find_class("UnityEngine", "GameObject"), "GetComponent", 1, sig), go, a) : NULL;
+}
+
+static void *add_component(void *go, void *klass)
+{
+    static const char *const sig[] = { "System.Type" };
+    void *a[] = { class_object(klass) };
+    return klass ? invoke(method_typed(find_class("UnityEngine", "GameObject"), "AddComponent", 1, sig), go, a) : NULL;
+}
+
+static void destroy_now(void *obj)
+{
+    void *a[] = { obj };
+    if (alive(obj)) invoke(method(ui.object, "DestroyImmediate", 1), NULL, a);
+}
+
+static void *instantiate(void *go, void *parent)
+{
+    static const char *const sig[] = { "UnityEngine.Object", "UnityEngine.Transform", "System.Boolean" };
+    uint8_t world = 0;
+    void *a[] = { go, parent, &world };
+    return invoke(method_typed(ui.object, "Instantiate", 3, sig), NULL, a);
+}
+
+static void *new_game_object(const char *name)
+{
+    static const char *const sig[] = { "System.String" };
+    void *k = find_class("UnityEngine", "GameObject"), *go = k ? il_object_new(k) : NULL;
+    void *a[] = { il_string_new(name) };
+    if (go) invoke(method_typed(k, ".ctor", 1, sig), go, a);
+    return go;
+}
+
+/* inactive, so that what is under it neither runs nor shows */
+static void *workshop(void)
+{
+    static void *t;
+    if (t) return t;
+    void *go = new_game_object("linux-characters"), *a[] = { go };
+    uint8_t off = 0;
+    void *b[] = { &off };
+    if (!go) return NULL;
+    invoke(method(find_class("UnityEngine", "GameObject"), "SetActive", 1), go, b);
+    invoke(method(ui.object, "DontDestroyOnLoad", 1), NULL, a);
+    t = hold(invoke(method(find_class("UnityEngine", "GameObject"), "get_transform", 0), go, NULL));
+    return t;
+}
+
+static int same(void *a, void *b)
+{
+    /* two wrappers of one Unity object are different pointers */
+    void *args[] = { a, b };
+    void *r = a && b ? invoke(method(ui.object, "op_Equality", 2), NULL, args) : NULL;
+    return r && *(uint8_t *)il_object_unbox(r);
+}
+
+static void set_vec(void *t, const char *setter, float *v)
+{
+    void *a[] = { v };
+    invoke(method(find_class("UnityEngine", "Transform"), setter, 1), t, a);
+}
+
+static int get_vec(void *t, const char *getter, float *v, int n)
+{
+    void *r = invoke(method(find_class("UnityEngine", "Transform"), getter, 0), t, NULL);
+    if (r) memcpy(v, il_object_unbox(r), sizeof *v * n);
+    return r != NULL;
+}
+
+static void set_parent(void *t, void *parent, uint8_t stay)
+{
+    void *a[] = { parent, &stay };
+    invoke(method(find_class("UnityEngine", "Transform"), "SetParent", 2), t, a);
+}
+
+/* the content object the game keeps for a loaded character, without a bundle */
+static void *new_content(void *klass, void *prefab)
+{
+    void *c = il_object_new(klass), *iter = NULL, *f;
+    while ((f = il_class_get_fields(klass, &iter)))
+        if (!strcmp(type_name(il_field_get_type(f)), "UnityEngine.GameObject")) il_field_set_value(c, f, prefab);
+    return c;
+}
+
+/* puts it in the cache, with us as a user */
+static void cache_put(void *info, void *content)
+{
+    void *a[] = { info, content };
+    if (!cached_content(info)) call(g_game.cache, g_game.cache_add, 2, a);
+    call(g_game.cache, g_game.cache_ref, 1, a);
+}
+
+static struct pin *pin_base(const char *id)
+{
+    struct pin *p = NULL;
+    for (int i = 0; i < MAX_MODS; ++i) {
+        if (!strcmp(g_pins[i].id, id)) return &g_pins[i];
+        if (!g_pins[i].id[0] && !p) p = &g_pins[i];
     }
-    for (int i = 0; i < w->nhandles; ++i) il_gchandle_free(w->handles[i]);
-    logf_("vrm: %s off %s", w->file, w->character);
-    memset(w, 0, sizeof *w);
-}
-
-static void worn_load(struct worn *w, const struct mod *m)
-{
-    char path[800];
-    void *vrm10 = find_class("UniVRM10", "Vrm10");
-    if (!vrm10 || !mod_path(m, path, sizeof path)) return;
-    /* path, canLoadVrm0X, controlRig None, showMeshes, awaitCaller, material
-       generator (null: UniVRM's URP one throws here), metaCallback, ct */
-    uint8_t vrm0x = 1, show = 0;
-    int rig = 0;
+    if (!p) return NULL;
+    snprintf(p->id, sizeof p->id, "%s", id);
+    p->info = hold(game_info(id));
+    p->failed = 1;
+    if (!p->info) {
+        logf_("own: no character %s", id);
+        return p;
+    }
+    p->failed = 0;
+    p->since = GetTickCount();
+    if ((p->content = cached_content(p->info))) return p;
+    void *loader = NULL;
+    int why = game_can_load(p->info, &loader);
     uint64_t token = 0;
-    void *args[] = { il_string_new(path), &vrm0x, &rig, &show, NULL, NULL, NULL, NULL, &token };
-    w->task = keep(w, invoke(method(vrm10, "LoadPathAsync", 9), NULL, args));
-    logf_("vrm: loading %s for %s", m->file, w->character);
+    void *a[] = { p->info, &token };
+    if (why) logf_("own: the game cannot load %s (%d)", id, why);
+    p->failed = why || !(p->box = hold(call(loader, g_game.load, 2, a)));
+    return p;
 }
 
-/* 1 while the load runs */
-static int worn_finish(struct worn *w)
+/* 1 when the base's prefab is there, -1 when it will not be */
+static int pin_ready(struct pin *p)
 {
-    void *k = il_object_get_class(w->task);
-    void *done = invoke(method(k, "get_IsCompleted", 0), w->task, NULL);
-    if (!done || !*(uint8_t *)il_object_unbox(done)) return 1;
-    void *faulted = invoke(method(k, "get_IsFaulted", 0), w->task, NULL);
-    void *instance = NULL;
-    if (faulted && *(uint8_t *)il_object_unbox(faulted)) {
-        char text[1024];
-        void *ex = invoke(method(k, "get_Exception", 0), w->task, NULL);
-        to_ascii(ex ? invoke(method(il_object_get_class(ex), "ToString", 0), ex, NULL) : NULL, text, sizeof text);
-        logf_("vrm: %s failed to load: %s", w->file, text);
-    } else {
-        instance = invoke(method(k, "get_Result", 0), w->task, NULL);
+    if (!p || p->failed) return -1;
+    if (p->prefab) return 1;
+    if (!p->content && p->box) {
+        /* UniTask<T>: source, result, token */
+        void **task = il_object_unbox(p->box);
+        void *a[] = { &task[2] };
+        int status = 1;
+        if (task[0]) {
+            void *s = call(task[0], "GetStatus", 1, a);
+            status = s ? *(int32_t *)il_object_unbox(s) : -1;
+            if (!status) return 0;
+            if (status == 1) p->content = call(task[0], "GetResult", 1, a);
+        } else {
+            p->content = task[1];
+        }
+        p->box = NULL;
     }
-    w->task = NULL;
-    if (!instance) return 0; /* stays as a failed entry, so it is not retried */
-    w->instance = keep(w, instance);
-    if (!w->her) {
-        /* loaded before her: bring her out now, put it on her when she exists */
-        w->go = keep(w, invoke(method(find_class("UnityEngine", "Component"), "get_gameObject", 0), instance, NULL));
-        w->waiting = 1;
-        w->since = GetTickCount();
-        if (!is_out(w->character)) bring_out(w->character);
-        return 0;
+    if (!p->content && !(p->content = cached_content(p->info))) {
+        /* The game was loading her itself, and a bundle opens only once. She
+           is in the cache when that is done. */
+        if (GetTickCount() - p->since < 20000) return 0;
+        p->failed = 1;
+        logf_("own: loading %s failed", p->id);
+        return -1;
     }
-    if (!alive(w->her)) {
-        w->go = keep(w, invoke(method(find_class("UnityEngine", "Component"), "get_gameObject", 0), instance, NULL));
-        worn_free(w);
-        return 0;
+    hold(p->content);
+    p->prefab = hold(field_typed(p->content, "UnityEngine.GameObject"));
+    cache_put(p->info, p->content);
+    logf_("own: %s loaded", p->id);
+    return 1;
+}
+
+#define BONES 55 /* HumanBodyBones */
+static int bones_of(void *animator, void **out)
+{
+    void *m = method(find_class("UnityEngine", "Animator"), "GetBoneTransform", 1);
+    int n = 0;
+    for (int i = 0; i < BONES; ++i) {
+        void *a[] = { &i };
+        n += (out[i] = hold(invoke(m, animator, a))) != NULL;
     }
-    vrm_attach(w);
+    return n;
+}
+
+struct move {
+    void *from[BONES], *to[BONES];
+    float scale;
+    int moved, remapped;
+};
+
+/* bone of the base's skeleton that t is, or hangs from */
+static int bone_above(const struct move *mv, void *t, int *exact)
+{
+    void *parent = method(find_class("UnityEngine", "Transform"), "get_parent", 0);
+    for (int up = 0; t && up < 24; ++up, t = invoke(parent, t, NULL))
+        for (int i = 0; i < BONES; ++i)
+            if (same(mv->from[i], t)) {
+                *exact = !up;
+                return i;
+            }
+    return -1;
+}
+
+/* hangs t from the VRM's bone the way it hung from the base's */
+static void move_part(struct move *mv, void *t)
+{
+    int exact = 0, b = bone_above(mv, t, &exact);
+    if (b < 0 || exact) return;
+    /* a finger the model does not have: use the hand */
+    void *to = mv->to[b];
+    if (!to && b >= 24) to = mv->to[b < 39 ? 17 : 18];
+    if (!to) return;
+    float p[3], from[3], at[3], s[3];
+    if (!get_vec(t, "get_position", p, 3) || !get_vec(mv->from[b], "get_position", from, 3) ||
+        !get_vec(to, "get_position", at, 3) || !get_vec(t, "get_localScale", s, 3))
+        return;
+    set_parent(t, to, 1);
+    for (int i = 0; i < 3; ++i) at[i] += (p[i] - from[i]) * mv->scale;
+    set_vec(t, "set_position", at);
+    ++mv->moved;
+}
+
+/* CharaData names bones and parts of the base; let it name the VRM's */
+static void remap_chara(struct move *mv, void *chara)
+{
+    void *iter = NULL, *f, *k = il_object_get_class(chara);
+    while ((f = il_class_get_fields(k, &iter))) {
+        const char *tn = type_name(il_field_get_type(f));
+        int many = !strcmp(tn, "UnityEngine.Transform[]");
+        if (!many && strcmp(tn, "UnityEngine.Transform")) continue;
+        void *v = NULL;
+        il_field_get_value(chara, f, &v);
+        for (uintptr_t i = 0, n = many ? array_len(v) : 1; v && i < n; ++i) {
+            void *t = many ? array_item(v, i) : v;
+            int exact = 0, b = alive(t) ? bone_above(mv, t, &exact) : -1;
+            if (b < 0) continue;
+            if (!exact) {
+                move_part(mv, t);
+                continue;
+            }
+            if (!mv->to[b]) continue;
+            if (many) ((void **)((char *)v + 0x20))[i] = hold(mv->to[b]);
+            else il_field_set_value(chara, f, mv->to[b]);
+            ++mv->remapped;
+        }
+    }
+}
+
+static void copy_fields(void *from, void *to, const char *const names[], int n)
+{
+    void *k = il_object_get_class(from), *iter = NULL, *f;
+    while ((f = il_class_get_fields(k, &iter))) {
+        if (il_field_get_flags(f) & 0x10) continue;
+        const char *fn = il_field_get_name(f), *tn = type_name(il_field_get_type(f));
+        int want = !n;
+        for (int i = 0; i < n; ++i) want |= !strcmp(fn, names[i]);
+        if (!want) continue;
+        uint64_t v[4] = { 0 };
+        il_field_get_value(from, f, v);
+        /* enums are the only values among them */
+        int value = strstr(tn, "Types") != NULL;
+        il_field_set_value(to, f, value ? (void *)v : (void *)v[0]);
+    }
+}
+
+/* the materials on the game's MToon with shading like the official
+ * characters', drawn on their layer and with their shadows */
+static void dress(void *vrm, void *base)
+{
+    void *renderer = find_class("UnityEngine", "Renderer"), *material = find_class("UnityEngine", "Material");
+    void *go_class = find_class("UnityEngine", "GameObject"), *transform = find_class("UnityEngine", "Transform");
+    void *theirs = children_of_type(base, find_class("UnityEngine", "SkinnedMeshRenderer"));
+    int layer = 0, cast = 1;
+    if (array_len(theirs)) {
+        layer = unbox_int(invoke(method(go_class, "get_layer", 0), object_of(array_item(theirs, 0)), NULL));
+        cast = unbox_int(invoke(method(renderer, "get_shadowCastingMode", 0), array_item(theirs, 0), NULL));
+    }
+    void *ts = children_of_type(vrm, transform), *la[] = { &layer };
+    for (uintptr_t i = 0; i < array_len(ts); ++i)
+        invoke(method(go_class, "set_layer", 1), object_of(array_item(ts, i)), la);
+
+    void *skinned = find_class("UnityEngine", "SkinnedMeshRenderer");
+    void *mtoon = game_mtoon(), *rs = children_of_type(vrm, renderer);
+    uint8_t off = 0, on = 1;
+    for (uintptr_t i = 0; i < array_len(rs); ++i) {
+        void *r = array_item(rs, i), *a[] = { &off }, *b[] = { &cast }, *c[] = { &on };
+        /* the official characters receive no real-time shadows either */
+        invoke(method(renderer, "set_receiveShadows", 1), r, a);
+        invoke(method(renderer, "set_shadowCastingMode", 1), r, b);
+        void *mats = mtoon ? invoke(method(renderer, "get_sharedMaterials", 0), r, NULL) : NULL;
+        for (uintptr_t j = 0; j < array_len(mats); ++j) {
+            void *m = array_item(mats, j);
+            void *now = m ? invoke(method(material, "get_shader", 0), m, NULL) : NULL;
+            if (!m || same(now, mtoon)) continue; /* shared by several meshes */
+            int queue = unbox_int(invoke(method(material, "get_renderQueue", 0), m, NULL));
+            void *sa[] = { mtoon }, *qa[] = { &queue };
+            invoke(method(material, "set_shader", 1), m, sa);
+            invoke(method(material, "set_renderQueue", 1), m, qa);
+            vrm_game_look(m);
+        }
+        invoke(method(renderer, "set_enabled", 1), r, c); /* UniVRM loaded them hidden */
+        /* Unity leaves out what it thinks is off the screen, going by a box
+           that does not fit these meshes in every pose. */
+        if (il_object_get_class(r) == skinned) invoke(method(skinned, "set_updateWhenOffscreen", 1), r, c);
+    }
+}
+
+/* Of the base's own meshes only the face stays, for its blend shapes: the
+ * animations and the lip sync move them and face_tick reads them. Without
+ * materials it is not drawn. */
+static void undress(void *base)
+{
+    void *smr = find_class("UnityEngine", "SkinnedMeshRenderer"), *mesh_class = find_class("UnityEngine", "Mesh");
+    void *renderer = find_class("UnityEngine", "Renderer");
+    void *rs = children_of_type(base, smr), *cloth = find_class("MagicaCloth2", "ClothBehaviour");
+    static const char *const sig[] = { "System.Type", "System.Int32" };
+    int none = 0;
+    void *ca[] = { class_object(find_class("UnityEngine", "Material")), &none };
+    void *empty = invoke(method_typed(find_class("System", "Array"), "CreateInstance", 2, sig), NULL, ca);
+    for (uintptr_t i = 0; i < array_len(rs); ++i) {
+        void *r = array_item(rs, i), *m = invoke(method(smr, "get_sharedMesh", 0), r, NULL);
+        int face = m && unbox_int(invoke(method(mesh_class, "get_blendShapeCount", 0), m, NULL)) > 0;
+        void *a[] = { empty };
+        if (face && empty) invoke(method(renderer, "set_sharedMaterials", 1), r, a);
+        else destroy_now(r);
+    }
+    /* cups, picks and other things in their hands */
+    rs = children_of_type(base, find_class("UnityEngine", "MeshRenderer"));
+    for (uintptr_t i = 0; i < array_len(rs); ++i) destroy_now(array_item(rs, i));
+    rs = cloth ? children_of_type(base, cloth) : NULL;
+    for (uintptr_t i = 0; i < array_len(rs); ++i) destroy_now(array_item(rs, i));
+}
+
+static int own_path(const struct own *o, char *out, int size)
+{
+    struct mod m;
+    memset(&m, 0, sizeof m);
+    snprintf(m.file, sizeof m.file, "%s", o->file);
+    return mod_path(&m, out, size);
+}
+
+/* class by its full name, silently */
+static void *find_quiet(const char *full)
+{
+    char ns[200];
+    const char *dot = strrchr(full, '.');
+    snprintf(ns, sizeof ns, "%.*s", dot ? (int)(dot - full) : 0, full);
+    size_t n = 0;
+    void **asms = il_domain_get_assemblies(il_domain_get(), &n);
+    for (size_t i = 0; i < n; ++i) {
+        void *k = il_class_from_name(il_assembly_get_image(asms[i]), ns, dot ? dot + 1 : full);
+        if (k) return k;
+    }
+    return NULL;
+}
+
+/* The banner of a slot is a picture, like the official ones: the model's head
+ * on the left and its name on the right. The head is photographed the first
+ * time the model is out and kept as raw RGBA in portraits/ next to
+ * characters.conf. */
+enum { BANNER_W = 472, BANNER_H = 100, HEAD_W = 170 };
+
+static void portrait_path(const struct own *o, char *out, int size)
+{
+    char conf[512];
+    mods_conf_path(conf, sizeof conf);
+    char *slash = strrchr(conf, '/');
+    if (slash) *slash = 0;
+    snprintf(out, size, "%s/portraits", conf);
+    CreateDirectoryA(out, NULL);
+    snprintf(out, size, "%s/portraits/%s.rgba", conf, o->banner + 6);
+}
+
+/* white text on black, as large as fits; read as coverage */
+static uint8_t *draw_name(const char *name, int left, int right)
+{
+    static uint8_t cover[BANNER_W * BANNER_H];
+    BITMAPINFO bi = { .bmiHeader = { sizeof bi.bmiHeader, BANNER_W, BANNER_H, 1, 32, BI_RGB } }; /* bottom up, as Unity */
+    uint32_t *bits = NULL;
+    WCHAR text[128];
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    memset(cover, 0, sizeof cover);
+    if (!bmp) {
+        DeleteDC(dc);
+        return cover;
+    }
+    HGDIOBJ old = SelectObject(dc, bmp);
+    SetTextColor(dc, RGB(255, 255, 255));
+    SetBkMode(dc, TRANSPARENT);
+    utf8_to_wide(name, text, 128);
+    for (int px = 46; px >= 18; px -= 4) {
+        HFONT font = CreateFontW(-px, 0, 0, 0, FW_BLACK, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Noto Sans");
+        HGDIOBJ was = SelectObject(dc, font);
+        RECT need = { 0, 0, right - left, 0 }, r = { left, 0, right, BANNER_H };
+        int flags = DT_CENTER | DT_NOPREFIX | (px <= 30 ? DT_WORDBREAK : DT_SINGLELINE);
+        DrawTextW(dc, text, -1, &need, flags | DT_CALCRECT);
+        int fits = need.right <= right - left && need.bottom <= BANNER_H - 8;
+        if (fits || px == 18) {
+            r.top = (BANNER_H - need.bottom) / 2;
+            DrawTextW(dc, text, -1, &r, flags | DT_END_ELLIPSIS);
+        }
+        SelectObject(dc, was);
+        DeleteObject(font);
+        if (fits) break;
+    }
+    GdiFlush();
+    for (int i = 0; i < BANNER_W * BANNER_H; ++i) cover[i] = (uint8_t)(bits[i] >> 8);
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    return cover;
+}
+
+static void own_draw_banner(struct own *o, const char *name)
+{
+    static const char *const sig[] = { "System.Int32", "System.Int32", "UnityEngine.TextureFormat", "System.Boolean" };
+    static const char *const raw[] = { "System.IntPtr", "System.Int32" };
+    static uint8_t px[BANNER_H][BANNER_W][4], head[BANNER_H][HEAD_W][4];
+    char path[600];
+    portrait_path(o, path, sizeof path);
+    FILE *f = fopen(path, "rb");
+    int have = f && fread(head, sizeof head, 1, f) == 1;
+    if (f) fclose(f);
+
+    /* the plate takes its colour from the hair: the upper half of the picture */
+    float sum[3] = { 0 }, n = 0, plate[3] = { 0.36f, 0.37f, 0.36f };
+    for (int y = BANNER_H / 2; have && y < BANNER_H; ++y)
+        for (int x = 0; x < HEAD_W; ++x)
+            if (head[y][x][3] > 200) {
+                for (int c = 0; c < 3; ++c) sum[c] += head[y][x][c] / 255.0f;
+                n += 1;
+            }
+    if (n > 0) {
+        float grey = (sum[0] + sum[1] + sum[2]) / 3;
+        for (int c = 0; c < 3; ++c) {
+            float v = (grey + (sum[c] - grey) * 1.6f) / (grey > 0 ? grey : 1) * 0.36f;
+            plate[c] = v < 0.08f ? 0.08f : v > 0.7f ? 0.7f : v;
+        }
+    }
+    uint8_t *text = draw_name(name, have ? HEAD_W + 6 : 14, BANNER_W - 14);
+    for (int y = 0; y < BANNER_H; ++y)
+        for (int x = 0; x < BANNER_W; ++x) {
+            float light = 0.85f + 0.45f * y / BANNER_H, a = have && x < HEAD_W ? head[y][x][3] / 255.0f : 0;
+            float shade = y + 2 < BANNER_H && x >= 2 ? text[(y + 2) * BANNER_W + x - 2] / 255.0f * 0.45f : 0;
+            float ink = text[y * BANNER_W + x] / 255.0f;
+            for (int c = 0; c < 3; ++c) {
+                float v = plate[c] * light;
+                v = v * (1 - a) + (a > 0 ? head[y][x][c] / 255.0f : 0) * a;
+                v *= 1 - shade;
+                v = v * (1 - ink) + ink;
+                px[y][x][c] = (uint8_t)((v > 1 ? 1 : v) * 255);
+            }
+            px[y][x][3] = 255;
+        }
+
+    void *k = find_class("UnityEngine", "Texture2D");
+    if (!o->texture) {
+        int w = BANNER_W, h = BANNER_H, rgba = 4;
+        uint8_t mips = 0;
+        void *a[] = { &w, &h, &rgba, &mips }, *t[] = { il_string_new(o->banner) };
+        o->texture = hold(il_object_new(k));
+        invoke(method_typed(k, ".ctor", 4, sig), o->texture, a);
+        invoke(method(ui.object, "set_name", 1), o->texture, t);
+    }
+    void *bytes = px;
+    int size = sizeof px;
+    void *b[] = { &bytes, &size };
+    invoke(method_typed(k, "LoadRawTextureData", 2, raw), o->texture, b);
+    invoke(method_typed(k, "Apply", 0, NULL), o->texture, NULL);
+}
+
+static int own_fail(struct own *o, const char *why)
+{
+    snprintf(o->error, sizeof o->error, "%s", why);
+    o->state = OWN_FAILED;
+    o->wanted = 0;
+    logf_("own: %s: %s", o->file, why);
     return 0;
 }
 
-/* the game can turn her meshes back on while she comes out */
-static void rehide(struct worn *w)
+/* instance: the Vrm10Instance UniVRM made. It stays in the workshop and owns
+ * the meshes and textures; the prefab is made of a copy of it. */
+static int own_build(struct own *o, struct pin *p, void *instance)
 {
-    void *renderer = find_class("UnityEngine", "Renderer");
-    uint8_t off = 0;
-    for (int i = 0; i < w->nhidden; ++i) {
-        void *r = invoke(method(renderer, "get_enabled", 0), w->hidden[i].renderer, NULL);
-        void *a[] = { &off };
-        if (r && *(uint8_t *)il_object_unbox(r)) invoke(method(renderer, "set_enabled", 1), w->hidden[i].renderer, a);
+    void *animator = find_class("UnityEngine", "Animator"), *transform = find_class("UnityEngine", "Transform");
+    void *vrm10 = find_class("UniVRM10", "Vrm10Instance"), *humanoid = find_class("UniHumanoid", "Humanoid");
+    set_parent(transform_of(instance), workshop(), 0);
+    void *base = instantiate(p->prefab, workshop());
+    void *vrm = instantiate(object_of(instance), workshop());
+    if (!base || !vrm) return own_fail(o, "The game could not copy it.");
+    hold(base);
+    hold(vrm);
+    void *ba = get_component(base, animator), *va = get_component(vrm, animator);
+    void *avatar = va ? invoke(method(animator, "get_avatar", 0), va, NULL) : NULL;
+    if (!ba || !avatar) return own_fail(o, "The model has no humanoid skeleton.");
+    void *bt = transform_of(ba), *vt = transform_of(va);
+
+    struct move *mv = calloc(1, sizeof *mv);
+    if (!mv) return own_fail(o, "Out of memory.");
+    int nb = bones_of(ba, mv->from), nv = bones_of(va, mv->to);
+    void *hs = invoke(method(animator, "get_humanScale", 0), ba, NULL), *vs = invoke(method(animator, "get_humanScale", 0), va, NULL);
+    float theirs = hs ? *(float *)il_object_unbox(hs) : 0, ours = vs ? *(float *)il_object_unbox(vs) : 0;
+    mv->scale = theirs > 0.01f && ours > 0.01f ? ours / theirs : 1;
+
+    dress(va, ba);
+    undress(ba);
+    /* UniVRM's component that frees the meshes; the original has one too */
+    void *owner = find_class("UniGLTF", "RuntimeGltfInstance");
+    destroy_now(owner ? get_component(vrm, owner) : NULL);
+
+    void *cs = children_of_type(ba, find_class("UnityEngine", "Collider"));
+    for (uintptr_t i = 0; i < array_len(cs); ++i) move_part(mv, transform_of(array_item(cs, i)));
+    void *chara = find_class("DesktopMate.Sdk.Character", "CharaData");
+    void *cd = chara ? get_component(base, chara) : NULL;
+    if (cd) remap_chara(mv, cd);
+
+    /* the avatar finds its bones by their path below the Animator */
+    int kids = unbox_int(invoke(method(transform, "get_childCount", 0), vt, NULL));
+    void *kid[128];
+    if (kids > 128) kids = 128;
+    for (int i = 0; i < kids; ++i) {
+        void *a[] = { &i };
+        kid[i] = hold(invoke(method(transform, "GetChild", 1), vt, a));
+    }
+    for (int i = 0; i < kids; ++i) set_parent(kid[i], bt, 0);
+    static const char *const fields[] = { "Vrm", "SpringBone", "UpdateType", "LookAtTargetType" };
+    void *src = get_component(vrm, vrm10), *dst = add_component(base, vrm10);
+    if (src && dst) copy_fields(src, dst, fields, 4);
+    src = get_component(vrm, humanoid);
+    dst = src ? get_component(base, humanoid) : NULL; /* added along with Vrm10Instance */
+    if (src && !dst) dst = add_component(base, humanoid);
+    if (dst) copy_fields(src, dst, NULL, 0);
+    void *aa[] = { avatar };
+    invoke(method(animator, "set_avatar", 1), ba, aa);
+    hold(avatar);
+
+    /* tells the copies the game makes of it apart */
+    char mark[300];
+    snprintf(mark, sizeof mark, "linux-mod:%s", o->file);
+    void *tag = new_game_object(mark);
+    if (tag) set_parent(invoke(method(find_class("UnityEngine", "GameObject"), "get_transform", 0), tag, NULL), bt, 0);
+    destroy(vrm);
+    logf_("own: %s built on %s: bones %d/%d, scale %.2f, %d parts moved, %d bones named", o->file, o->base, nv, nb,
+          mv->scale, mv->moved, mv->remapped);
+    free(mv);
+    o->prefab = base;
+    return 1;
+}
+
+static int own_load_model(struct own *o, const char *path)
+{
+    void *vrm10 = find_class("UniVRM10", "Vrm10");
+    /* UniVRM's own choice is its URP one, whose shader is not in the game;
+       MToon10 of the built-in pipeline is */
+    void *gc = find_class("UniVRM10", "BuiltInVrm10MaterialDescriptorGenerator"), *gen = gc ? hold(il_object_new(gc)) : NULL;
+    if (!vrm10 || !gen) return own_fail(o, "This version of the game has no VRM loader.");
+    invoke(method(gc, ".ctor", 0), gen, NULL);
+    /* by parameter type: their number changed between game versions */
+    void *m = NULL, *iter = NULL, *x;
+    while ((x = il_class_get_methods(vrm10, &iter)))
+        if (!strcmp(il_method_get_name(x), "LoadPathAsync")) m = x;
+    uint8_t yes = 1, no = 0;
+    int rig = 0, bools = 0;
+    uint64_t token = 0;
+    void *a[16] = { 0 };
+    uint32_t n = m ? il_method_get_param_count(m) : 0;
+    if (!n || n > 16) return own_fail(o, "This version of the game loads VRM files differently.");
+    for (uint32_t i = 0; i < n; ++i) {
+        const char *tn = param_name(m, i);
+        void *pt = il_method_get_param(m, i), *pk = NULL;
+        (void)pt;
+        if (!strcmp(tn, "System.String")) a[i] = il_string_new(path);
+        else if (!strcmp(tn, "System.Boolean")) a[i] = bools++ ? &no : &yes; /* VRM 0.x too; meshes hidden */
+        else if (strstr(tn, "ControlRigGenerationOption")) a[i] = &rig;
+        else if (strstr(tn, "CancellationToken")) a[i] = &token;
+        else if ((pk = find_quiet(tn)) && il_class_get_method_from_name(pk, "GetGltfDefault", 1)) a[i] = gen;
+    }
+    o->task = hold(invoke(m, NULL, a));
+    return o->task ? 1 : own_fail(o, "The game did not start loading it.");
+}
+
+/* Makes the entry in the game's list, or fits it to another base. An entry
+ * never leaves the list, the game's menu does not expect that. */
+static int own_register(struct own *o, const char *base_id, const char *name)
+{
+    void *base = game_info(base_id);
+    if (!base) return own_fail(o, "Its base character is not in the game.");
+    int why = game_can_load(base, NULL);
+    if (why) return own_fail(o, why == 1 ? "Its base character is not licensed." : "The game cannot load its base character.");
+    const char *tail = strrchr(base_id, '/');
+    char id[200], stem[48];
+    int n = 0;
+    uint32_t h = 2166136261u;
+    for (const char *c = o->file; *c; ++c) {
+        h = (h ^ (uint8_t)*c) * 16777619u;
+        if (n < 32 && isalnum((unsigned char)*c)) stem[n++] = *c;
+    }
+    snprintf(stem + n, sizeof stem - n, "-%08x", (unsigned)h);
+    snprintf(o->banner, sizeof o->banner, "linux-%s", stem);
+    snprintf(id, sizeof id, "%s/../%s", o->banner, tail ? tail + 1 : base_id);
+    own_draw_banner(o, name);
+    void *k = il_object_get_class(base), *info = o->info ? o->info : hold(il_object_new(k)), *iter = NULL, *f;
+    copy_into(info, base);
+    while ((f = il_class_get_fields(k, &iter))) {
+        const char *tn = type_name(il_field_get_type(f));
+        if (!strcmp(tn, "System.String")) il_field_set_value(info, f, il_string_new(id));
+        if (!strcmp(tn, "UnityEngine.Texture2D")) il_field_set_value(info, f, o->texture);
+    }
+    if (!o->info) {
+        int at = 0;
+        void *a[] = { &at, info };
+        invoke(method(il_object_get_class(g_game.list), "Insert", 2), g_game.list, a);
+        o->info = info;
+    }
+    if (o->prefab) destroy(o->prefab);
+    o->prefab = NULL;
+    o->error[0] = 0;
+    o->state = OWN_IDLE;
+    snprintf(o->base, sizeof o->base, "%s", base_id);
+    return 1;
+}
+
+/* The game saves which character is in which slot, and at its next start it
+ * expects every one of them in its list. Ours are not in it that early, or at
+ * all without this patch, and it would stop halfway. So the slot is saved with
+ * the base's name: she comes back at the start and the custom character takes
+ * over from her. Its place and size are saved apart, under its own id. */
+static struct own *own_for(const struct mod *m);
+struct unitask { void *source; int64_t token; };
+typedef struct unitask (*save_slots_t)(void *self, void *slots, void *method);
+static save_slots_t g_save_slots;
+static int g_restored; /* those that were out last time have been called */
+
+static struct unitask save_slots(void *self, void *slots, void *mi)
+{
+    struct unitask r = g_save_slots(self, slots, mi);
+    void *prefs = find_class("UnityEngine", "PlayerPrefs");
+    char id[200];
+    int n = (int)array_len(slots), ours = 0;
+    for (g_nout = 0; g_nout < n && g_nout < 16; ++g_nout)
+        to_ascii(call(array_item(slots, g_nout), "get_Identifier", 0, NULL), g_out[g_nout], sizeof g_out[0]);
+    for (int i = 0; i < MAX_MODS; ++i) {
+        struct own *o = &g_own[i]; /* deleted ones may still be out */
+        struct mod *m = NULL;
+        if (!o->info) continue;
+        for (int j = 0; j < g_nmods; ++j)
+            if (!strcmp(g_mods[j].file, o->file)) m = &g_mods[j];
+        if (m && g_restored && !o->wanted) m->on = 0; /* else still on its way */
+        for (int j = 0; j < n; ++j) {
+            char slot[80], key[40];
+            to_ascii(call(array_item(slots, j), "get_Identifier", 0, NULL), id, sizeof id);
+            snprintf(slot, sizeof slot, "Release/%s/", o->banner);
+            if (strncmp(id, slot, strlen(slot))) continue;
+            snprintf(key, sizeof key, "CharacterSlot/%d", j);
+            void *a[] = { il_string_new(key), il_string_new(o->base) };
+            invoke(method(prefs, "SetString", 2), NULL, a);
+            if (m) m->on = 1;
+            ++ours;
+        }
+    }
+    if (ours) invoke(method(prefs, "Save", 0), NULL, NULL);
+    mods_save();
+    return r;
+}
+
+/* An interface call takes the function from the object's class, where it stands
+ * next to its MethodInfo; that begins with the function too. */
+static int guard_saves(void *store, const char *save)
+{
+    void *k = store ? il_object_get_class(store) : NULL, *m = k ? il_class_get_method_from_name(k, save, 1) : NULL;
+    if (!m) {
+        logf_("game: nothing saves the slots");
+        return 0;
+    }
+    void **p = k;
+    for (int i = 0; i < 400 && !IsBadReadPtr(p + i, 16); ++i) {
+        DWORD old;
+        if (p[i + 1] != m || p[i] != *(void **)m) continue;
+        if (!VirtualProtect(p + i, sizeof *p, PAGE_READWRITE, &old)) break;
+        g_save_slots = (save_slots_t)p[i];
+        p[i] = (void *)save_slots;
+        VirtualProtect(p + i, sizeof *p, old, &old);
+        logf_("game: slots are saved through us");
+        return 1;
+    }
+    logf_("game: %s is not in its class", save);
+    return 0;
+}
+
+static void own_tick(void)
+{
+    if (!g_game.state) game_find();
+    if (g_game.state != 1) return;
+    for (int i = 0; i < MAX_MODS; ++i) {
+        struct own *o = &g_own[i];
+        if (o->state != OWN_BASE && o->state != OWN_MODEL) continue;
+        struct pin *p = pin_base(o->base);
+        int r = pin_ready(p);
+        if (r < 0) {
+            if (p) memset(p, 0, sizeof *p); /* the next click tries again */
+            own_fail(o, "The game cannot load its base character.");
+        }
+        if (r <= 0) return; /* one at a time */
+        if (o->state == OWN_BASE) {
+            char path[800];
+            if (!own_path(o, path, sizeof path)) own_fail(o, "The file is gone.");
+            else if (own_load_model(o, path)) o->state = OWN_MODEL;
+            return;
+        }
+        void *k = il_object_get_class(o->task);
+        void *done = invoke(method(k, "get_IsCompleted", 0), o->task, NULL);
+        if (!done || !*(uint8_t *)il_object_unbox(done)) return;
+        void *bad = invoke(method(k, "get_IsFaulted", 0), o->task, NULL);
+        if (bad && *(uint8_t *)il_object_unbox(bad)) {
+            char text[1024];
+            void *ex = invoke(method(k, "get_Exception", 0), o->task, NULL);
+            to_ascii(ex ? invoke(method(il_object_get_class(ex), "ToString", 0), ex, NULL) : NULL, text, sizeof text);
+            logf_("own: %s: %s", o->file, text);
+            own_fail(o, strstr(text, "Shader") ? "It uses a material this game has no shader for." : "The game cannot read this file as a VRM model.");
+            return;
+        }
+        void *instance = hold(invoke(method(k, "get_Result", 0), o->task, NULL));
+        o->task = NULL;
+        if (!instance) {
+            own_fail(o, "The game cannot read this file as a VRM model.");
+        } else if (own_build(o, p, instance)) {
+            cache_put(o->info, hold(new_content(il_object_get_class(p->content), o->prefab)));
+            o->state = OWN_READY;
+            o->since = GetTickCount();
+            o->tries = 0;
+        }
+        return;
     }
 }
 
-static void worn_tick(void)
+static struct own *own_for(const struct mod *m)
 {
-    DWORD now = GetTickCount();
-    int loading = 0;
-    g_watching = 0;
-    for (int i = 0; i < MAX_WORN; ++i) {
-        struct worn *w = &g_worn[i];
-        if (!w->character[0]) continue;
-        const struct mod *m = mod_on_for(w->character);
-        int on = m && !strcmp(m->file, w->file);
-        if (w->task && worn_finish(w)) {
-            loading = 1; /* finishes even when no longer wanted, then goes */
-            continue;
+    struct own *o = NULL;
+    for (int i = 0; i < MAX_MODS; ++i) {
+        if (!strcmp(g_own[i].file, m->file)) return &g_own[i];
+        if (!g_own[i].file[0] && !o) o = &g_own[i];
+    }
+    if (o) {
+        memset(o, 0, sizeof *o);
+        snprintf(o->file, sizeof o->file, "%s", m->file);
+    }
+    return o;
+}
+
+/* The copies on the screen, by the tag own_build left in them. */
+static void live_tick(void)
+{
+    static DWORD last;
+    if (g_game.state != 1 || GetTickCount() - last < 400) return;
+    last = GetTickCount();
+    void *vrm10 = find_class("UniVRM10", "Vrm10Instance"), *transform = find_class("UnityEngine", "Transform");
+    int none = 0;
+    void *fa[] = { class_object(vrm10), &none };
+    void *all = invoke(ui.find_objects, NULL, fa); /* active ones: not the prefabs */
+    for (int i = 0; i < MAX_LIVE; ++i) {
+        struct live *w = &g_live[i];
+        if (!w->file[0] || alive(w->instance)) continue;
+        for (int h = 0; h < w->nhandles; ++h) il_gchandle_free(w->handles[h]);
+        logf_("own: %s left", w->file);
+        memset(w, 0, sizeof *w);
+    }
+    for (uintptr_t i = 0; i < array_len(all); ++i) {
+        void *x = array_item(all, i), *t = transform_of(x);
+        struct live *slot = NULL;
+        int known = 0;
+        for (int j = 0; j < MAX_LIVE; ++j) {
+            known |= g_live[j].file[0] && same(g_live[j].instance, x);
+            if (!g_live[j].file[0] && !slot) slot = &g_live[j];
         }
-        if (!w->character[0]) continue;
-        if (w->leaving) {
-            if (!alive(w->her) || now - w->since > 8000) worn_free(w);
-            continue;
+        for (int j = 0; !known && slot && j < g_nmods; ++j) {
+            char tag[300];
+            snprintf(tag, sizeof tag, "linux-mod:%s", g_mods[j].file);
+            void *a[] = { il_string_new(tag) };
+            if (!alive(invoke(method(transform, "Find", 1), t, a))) continue;
+            snprintf(slot->file, sizeof slot->file, "%s", g_mods[j].file);
+            slot->instance = keep(slot, x);
+            slot->her = keep(slot, get_component(object_of(x), find_class("UnityEngine", "Animator")));
+            slot->since = GetTickCount();
+            logf_("own: %s is out", slot->file);
+            face_setup(slot);
+            break;
         }
-        if (w->waiting) {
-            void *her = on ? find_animator_for(w->character) : NULL;
-            if (her) {
-                w->her = keep(w, her);
-                w->waiting = 0;
-                vrm_attach(w);
-            } else if (!on || now - w->since > 20000) {
-                logf_("vrm: %s did not come out", w->character);
-                worn_free(w);
-                continue;
+    }
+}
+
+/* A camera of our own in front of her head draws into a texture for a few
+ * frames, then the texture is read back. */
+static void portrait_tick(void)
+{
+    static void *cam_object, *cam, *target;
+    static struct own *of;
+    static DWORD since;
+    static const char *const size3[] = { "System.Int32", "System.Int32", "System.Int32" };
+    void *kcam = find_class("UnityEngine", "Camera"), *krt = find_class("UnityEngine", "RenderTexture");
+    void *ktex = find_class("UnityEngine", "Texture2D"), *anim = find_class("UnityEngine", "Animator");
+    if (cam_object) {
+        if (GetTickCount() - since < 80) return;
+        static uint8_t head[BANNER_H][HEAD_W][4];
+        int w = HEAD_W, h = BANNER_H, rgba = 4, zero = 0, solid = 0;
+        uint8_t mips = 0;
+        static const char *const sig[] = { "System.Int32", "System.Int32", "UnityEngine.TextureFormat", "System.Boolean" };
+        void *t = il_object_new(ktex), *a[] = { &w, &h, &rgba, &mips }, *on[] = { target }, *off[] = { NULL };
+        uint32_t handle = il_gchandle_new(t, 0);
+        invoke(method_typed(ktex, ".ctor", 4, sig), t, a);
+        float rect[4] = { 0, 0, HEAD_W, BANNER_H };
+        void *b[] = { rect, &zero, &zero };
+        invoke(method(krt, "set_active", 1), NULL, on);
+        invoke(method(ktex, "ReadPixels", 3), t, b);
+        invoke(method(krt, "set_active", 1), NULL, off);
+        void *data = invoke(method_typed(ktex, "GetRawTextureData", 0, NULL), t, NULL);
+        if (array_len(data) == sizeof head) memcpy(head, (char *)data + 0x20, sizeof head);
+        for (int i = 0; i < HEAD_W * BANNER_H; ++i) solid += head[i / HEAD_W][i % HEAD_W][3] > 200;
+        if (array_len(data) == sizeof head && solid > HEAD_W * BANNER_H / 12) {
+            char path[600];
+            portrait_path(of, path, sizeof path);
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                fwrite(head, sizeof head, 1, f);
+                fclose(f);
             }
-            g_watching++;
-            continue;
+            for (int i = 0; i < g_nmods; ++i)
+                if (!strcmp(g_mods[i].file, of->file)) own_draw_banner(of, g_mods[i].name);
         }
-        if (!w->instance) {
-            if (!on) worn_free(w); /* a failed load stays until the mod is off */
-            continue;
-        }
-        if (!on || !is_out(w->character) || !alive(w->her)) {
-            worn_free(w);
-            continue;
-        }
-        if (now - w->since < 5000) {
-            rehide(w);
-            g_watching++;
-        }
+        logf_("own: portrait of %s, %d of %d pixels", of->file, solid, HEAD_W * BANNER_H);
+        invoke(method(kcam, "set_targetTexture", 1), cam, off);
+        destroy(cam_object);
+        destroy(target);
+        destroy(t);
+        il_gchandle_free(handle);
+        cam_object = NULL;
+        return;
     }
-    if (loading) return;
-    for (int n = 0; n < g_nmods; ++n) {
-        struct mod *m = &g_mods[n];
-        int out = m->on && is_out(m->base);
-        if (!out && !(m->on && m->calling)) continue;
-        int have = 0;
-        for (int i = 0; i < MAX_WORN; ++i) have |= !strcmp(g_worn[i].character, m->base) && !strcmp(g_worn[i].file, m->file);
-        if (have) continue;
-        void *her = out ? find_animator_for(m->base) : NULL;
-        if (out && !her) continue; /* her model is not there yet */
-        for (int i = 0; i < MAX_WORN; ++i) {
-            struct worn *w = &g_worn[i];
-            if (w->character[0]) continue;
-            snprintf(w->character, sizeof w->character, "%s", m->base);
-            snprintf(w->file, sizeof w->file, "%s", m->file);
-            w->her = her ? keep(w, her) : NULL;
-            m->calling = 0;
-            worn_load(w, m);
-            return;
+    for (int i = 0; i < MAX_LIVE; ++i) {
+        struct live *w = &g_live[i];
+        if (!w->file[0] || w->photographed || GetTickCount() - w->since < 5000) continue;
+        /* not mid-blink, if there is a choice */
+        if (!w->calm && GetTickCount() - w->since < 60000) continue;
+        of = NULL;
+        for (int j = 0; j < MAX_MODS; ++j)
+            if (!strcmp(g_own[j].file, w->file)) of = &g_own[j];
+        if (of && of->standin) { /* her base may stand in the same place */
+            w->since = GetTickCount();
+            continue;
         }
+        w->photographed = 1;
+        char path[600];
+        if (!of) continue;
+        portrait_path(of, path, sizeof path);
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) continue;
+
+        int bone = 10, foot = 5; /* Head, LeftFoot */
+        void *ha[] = { &bone }, *fa[] = { &foot };
+        void *head = invoke(method(anim, "GetBoneTransform", 1), w->her, ha);
+        void *low = invoke(method(anim, "GetBoneTransform", 1), w->her, fa);
+        float p[3], q[3], fwd[3];
+        if (!head || !low || !get_vec(head, "get_position", p, 3) || !get_vec(low, "get_position", q, 3) ||
+            !get_vec(transform_of(w->her), "get_forward", fwd, 3))
+            continue;
+        float up[3] = { p[0] - q[0], p[1] - q[1], p[2] - q[2] };
+        float tall = up[1] > 0 ? up[1] : -up[1];
+        float half = tall * 0.125f, clear[4] = { 0 }, front = tall * 0.7f, behind = tall * 1.4f;
+        float at[3] = { p[0] + fwd[0] * tall, p[1] + tall * 0.05f, p[2] + fwd[2] * tall };
+        int width = HEAD_W, height = BANNER_H, depth = 24, flags = 2 /* SolidColor */;
+        int layers = 0;
+        void *rs = children_of_type(w->her, find_class("UnityEngine", "SkinnedMeshRenderer"));
+        for (uintptr_t j = 0; j < array_len(rs); ++j)
+            layers |= 1 << unbox_int(invoke(method(find_class("UnityEngine", "GameObject"), "get_layer", 0), object_of(array_item(rs, j)), NULL));
+        uint8_t yes = 1;
+        void *ta[] = { &width, &height, &depth };
+        target = hold(il_object_new(krt));
+        invoke(method_typed(krt, ".ctor", 3, size3), target, ta);
+        cam_object = hold(new_game_object("linux-portrait"));
+        cam = hold(add_component(cam_object, kcam));
+        void *t = transform_of(cam);
+        set_vec(t, "set_position", at);
+        float back[3] = { -fwd[0], 0, -fwd[2] };
+        set_vec(t, "set_forward", back);
+        struct { const char *name; void *v; } set[] = {
+            { "set_orthographic", &yes }, { "set_orthographicSize", &half }, { "set_nearClipPlane", &front },
+            { "set_farClipPlane", &behind }, { "set_clearFlags", &flags }, { "set_backgroundColor", clear },
+            { "set_cullingMask", &layers }, { "set_targetTexture", target },
+        };
+        for (int j = 0; j < 8; ++j) {
+            void *a[] = { set[j].v };
+            invoke(method(kcam, set[j].name, 1), cam, a);
+        }
+        set_parent(t, head, 1); /* she keeps moving */
+        since = GetTickCount();
+        return;
     }
+}
+
+static int is_live(const struct mod *m)
+{
+    for (int i = 0; i < MAX_LIVE; ++i)
+        if (!strcmp(g_live[i].file, m->file)) return 1;
+    return 0;
 }
 
 /* The game's character list: the banner of each slot is named after the
  * character ("1stPLACE_IA"), its button brings the character out. */
-#define MAX_CHARS 64
+#define MAX_CHARS 128
 static char g_chars[MAX_CHARS][128];
 static void *g_char_buttons[MAX_CHARS];
 static uint32_t g_char_handles[MAX_CHARS];
@@ -1717,6 +2637,15 @@ static void scan_characters(void *slots)
     g_nchars = n;
 }
 
+/* by the id of a character, or "Release/" and the banner of one of ours */
+static int is_out(const char *id)
+{
+    size_t n = strlen(id);
+    for (int i = 0; i < g_nout; ++i)
+        if (!strncmp(g_out[i], id, n) && (!g_out[i][n] || g_out[i][n] == '/')) return 1;
+    return 0;
+}
+
 static void bring_out(const char *id)
 {
     void *button = find_class("UnityEngine.UIElements", "Button");
@@ -1732,34 +2661,11 @@ static void bring_out(const char *id)
     logf_("mods: no slot for %s", id);
 }
 
-/* The Mods block above the game's list: a card per mod (the game's green
- * check while it is worn, a gear for its editor), "Add a VRM model" and the
- * editor of one mod at a time. */
-static void *g_mods_box, *g_add_card, *g_edit_name, *g_edit_base, *g_edit_delete, *g_edit_delete_label;
-static void *g_cards[MAX_MODS], *g_card_names[MAX_MODS], *g_card_subs[MAX_MODS], *g_checks[MAX_MODS], *g_gears[MAX_MODS];
-static int g_ncards, g_shown[MAX_MODS], g_editing = -1, g_delete_armed;
-
 static void hide_input(void *toggle)
 {
     void *mark = find_element(toggle, "unity-checkmark", 0);
     void *box = mark ? invoke(ui.get_parent, mark, NULL) : NULL;
     if (box) style_enum(box, "display", 1);
-}
-
-static void card_frame(void *e, float r, float g, float b)
-{
-    static const char *corners[] = { "TopLeft", "TopRight", "BottomRight", "BottomLeft" };
-    static const char *sides[] = { "Top", "Right", "Bottom", "Left" };
-    char n[64];
-    style_color(e, "backgroundColor", r, g, b, 1);
-    for (int i = 0; i < 4; ++i) {
-        snprintf(n, sizeof n, "border%sWidth", sides[i]);
-        style_float(e, n, 2);
-        snprintf(n, sizeof n, "border%sColor", sides[i]);
-        style_color(e, n, 0.85f, 0.85f, 0.85f, 1);
-        snprintf(n, sizeof n, "border%sRadius", corners[i]);
-        style_px(e, n, 3);
-    }
 }
 
 static void no_spacing(void *e)
@@ -1783,172 +2689,21 @@ static void *new_label(const char *text, float size, int bold, float alpha)
     return l;
 }
 
-/* A toggle that looks like a button; *sub gets a second, smaller line. In a
- * character-slot it takes the game's slot size (the class fills its parent). */
-static void *add_card(void *parent, int in_slot, const char *name, const char *caption, void **label, void **sub)
-{
-    void *t = new_element(ui.toggle, NULL,
-                          in_slot ? "unity-base-field--no-label character-slot__main" : "unity-base-field--no-label", name);
-    hide_input(t);
-    style_px(t, "paddingLeft", 28);
-    style_px(t, "paddingRight", 28);
-    card_frame(t, 0.17f, 0.17f, 0.19f);
-    style_enum(t, "flexDirection", 0); /* Column */
-    style_enum(t, "justifyContent", 1); /* Center */
-    style_enum(t, "alignItems", 2);     /* Center */
-    void *l = new_label(caption, sub ? 15 : 16, 1, 1);
-    add_child(t, l);
-    if (label) *label = l;
-    if (sub) {
-        *sub = new_label("", 11, 0, 0.75f);
-        add_child(t, *sub);
-    }
-    add_child(parent, t);
-    il_gchandle_new(t, 0);
-    return t;
-}
-
-static void *add_heading(void *parent, const char *text, float size, int bold, float alpha)
-{
-    void *l = new_element(ui.label, text, NULL, NULL);
-    label_style(l, size, bold, alpha);
-    style_px(l, "marginTop", 6);
-    style_px(l, "marginBottom", 6);
-    style_enum(l, "whiteSpace", 0); /* Normal: wraps */
-    add_child(parent, l);
-    return l;
-}
-
 static void set_text(void *label, const char *text)
 {
     void *a[] = { il_string_new(text) };
     invoke(method(ui.label, "set_text", 1), label, a);
 }
 
-static void card_sub(int i)
-{
-    char who[128], text[160];
-    pretty_character(g_mods[i].base, who, sizeof who);
-    snprintf(text, sizeof text, "as %s", who);
-    set_text(g_card_subs[i], text);
-}
+/* ---- custom characters in the menu ---- */
 
-static void build_editor(void *parent, int i)
-{
-    void *box = new_element(ui.element, NULL, NULL, "linux-mod-editor");
-    card_frame(box, 0.12f, 0.12f, 0.14f);
-    style_px(box, "paddingLeft", 8);
-    style_px(box, "paddingRight", 8);
-    style_px(box, "paddingBottom", 8);
-    style_px(box, "marginBottom", 8);
-    add_heading(box, "Name", 13, 1, 0.9f);
-    void *tf = find_class("UnityEngine.UIElements", "TextField");
-    g_edit_name = il_object_new(tf);
-    invoke(method(tf, ".ctor", 0), g_edit_name, NULL);
-    void *na[] = { il_string_new(g_mods[i].name) };
-    invoke(method(tf, "SetValueWithoutNotify", 1), g_edit_name, na);
-    void *input = find_element(g_edit_name, "unity-text-input", 0);
-    if (input) {
-        style_color(input, "backgroundColor", 0.08f, 0.08f, 0.09f, 1);
-        style_color(input, "color", 1, 1, 1, 1);
-        style_px(input, "fontSize", 15);
-    }
-    add_child(box, g_edit_name);
-    il_gchandle_new(g_edit_name, 0);
-
-    add_heading(box, "Animations and voice of", 13, 1, 0.9f);
-    void *dd = find_class("UnityEngine.UIElements", "DropdownField");
-    g_edit_base = new_element(dd, NULL, "unity-base-field--no-label menu-dropdown", NULL);
-    void *list = invoke(method(dd, "get_choices", 0), g_edit_base, NULL);
-    if (!list) {
-        /* a new List<string>, made from the class of the game's own dropdown list */
-        void *other = find_in_documents("voice-pattern-dropdown");
-        void *ol = other ? invoke(method(dd, "get_choices", 0), other, NULL) : NULL;
-        if (ol && (list = il_object_new(il_object_get_class(ol)))) invoke(method(il_object_get_class(ol), ".ctor", 0), list, NULL);
-    }
-    char who[128], current[128];
-    pretty_character(g_mods[i].base, current, sizeof current);
-    for (int c = 0; list && c < g_nchars; ++c) {
-        pretty_character(g_chars[c], who, sizeof who);
-        void *a[] = { il_string_new(who) };
-        invoke(method(il_object_get_class(list), "Add", 1), list, a);
-    }
-    if (list) {
-        void *a[] = { list };
-        invoke(method(dd, "set_choices", 1), g_edit_base, a);
-    }
-    void *va[] = { il_string_new(current) };
-    invoke(method(dd, "SetValueWithoutNotify", 1), g_edit_base, va);
-    add_child(box, g_edit_base);
-    il_gchandle_new(g_edit_base, 0);
-
-    g_edit_delete = add_card(box, 0, "linux-mod-delete", "Delete", &g_edit_delete_label, NULL);
-    card_frame(g_edit_delete, 0.45f, 0.12f, 0.12f);
-    style_px(g_edit_delete, "height", 30);
-    style_px(g_edit_delete, "marginLeft", 0);
-    style_px(g_edit_delete, "marginRight", 0);
-    g_delete_armed = 0;
-    add_child(parent, box);
-}
-
-static void build_mods(void *slots)
-{
-    void *parent = invoke(ui.get_parent, slots, NULL);
-    if (!parent) return;
-    scan_characters(slots);
-    void *ia[] = { slots };
-    int at = unbox_int(invoke(method(ui.element, "IndexOf", 1), parent, ia));
-    /* the game's list keeps 16 px on the left for the check icon */
-    void *box = new_element(ui.element, NULL, NULL, "linux-mods");
-    style_px(box, "paddingLeft", 16);
-    style_px(box, "paddingRight", 15);
-    add_heading(box, "Mods", 20, 1, 1);
-    for (int i = 0; i < g_nmods; ++i) {
-        char name[32];
-        void *slot = new_element(ui.element, NULL, "character-slot", NULL);
-        snprintf(name, sizeof name, "linux-mod-%d", i);
-        g_cards[i] = add_card(slot, 1, name, g_mods[i].name, &g_card_names[i], &g_card_subs[i]);
-        card_sub(i);
-        g_checks[i] = new_element(ui.element, NULL, "character-slot__choice-icon", NULL);
-        add_child(slot, g_checks[i]);
-        il_gchandle_new(g_checks[i], 0);
-        g_gears[i] = new_element(ui.toggle, NULL, "unity-base-field--no-label character-slot__setting-button", NULL);
-        hide_input(g_gears[i]);
-        style_enum(g_gears[i], "display", 0);
-        style_enum(g_gears[i], "position", 1); /* Absolute */
-        style_px(g_gears[i], "right", 6);
-        style_px(g_gears[i], "top", 6);
-        style_px(g_gears[i], "width", 26);
-        style_px(g_gears[i], "height", 26);
-        add_child(slot, g_gears[i]);
-        il_gchandle_new(g_gears[i], 0);
-        g_shown[i] = -1;
-        add_child(box, slot);
-        if (i == g_editing) build_editor(box, i);
-    }
-    g_ncards = g_nmods;
-    void *slot = new_element(ui.element, NULL, "character-slot", NULL);
-    g_add_card = add_card(slot, 1, "linux-mods-add", "+  Add a VRM model", NULL, NULL);
-    add_child(box, slot);
-    add_heading(box, "A mod is worn by the character chosen with its gear and uses that character's animations and voice.",
-                12, 0, 0.8f);
-    add_heading(box, "Characters", 20, 1, 1);
-    void *a[] = { &at, box };
-    invoke(method(ui.element, "Insert", 2), parent, a);
-    il_gchandle_new(box, 0);
-    g_mods_box = box;
-}
-
-static void rebuild_mods(void)
-{
-    if (g_mods_box) invoke(method(ui.element, "RemoveFromHierarchy", 0), g_mods_box, NULL);
-    g_mods_box = NULL;
-    g_ncards = 0;
-}
+static void *g_add_slot, *g_add_card;
+static void *g_vrm_box, *g_vrm_pick, *g_vrm_name, *g_vrm_base, *g_vrm_delete, *g_vrm_delete_label;
+static int g_vrm_at, g_vrm_armed, g_vrm_stale;
 
 static int toggled(void *t)
 {
-    void *r = invoke(method(ui.toggle, "get_value", 0), t, NULL);
+    void *r = t ? invoke(method(ui.toggle, "get_value", 0), t, NULL) : NULL;
     return r && *(uint8_t *)il_object_unbox(r);
 }
 
@@ -1959,143 +2714,459 @@ static void set_toggle(void *t, int v)
     invoke(method(ui.toggle, "SetValueWithoutNotify", 1), t, a);
 }
 
-/* a click on a mod card: wear it (bringing its character out) or take it off */
+/* a white pill with dark text, like the buttons of the first menu page */
+static void *add_pill(void *parent, const char *name, const char *caption, float height, void **label)
+{
+    static const char *const corners[] = { "TopLeft", "TopRight", "BottomRight", "BottomLeft" };
+    static const char *const sides[] = { "Top", "Right", "Bottom", "Left" };
+    char n[64];
+    void *t = new_element(ui.toggle, NULL, "unity-base-field--no-label", name);
+    hide_input(t);
+    no_spacing(t);
+    for (int i = 0; i < 4; ++i) {
+        snprintf(n, sizeof n, "border%sWidth", sides[i]);
+        style_float(t, n, 1);
+        snprintf(n, sizeof n, "border%sColor", sides[i]);
+        style_color(t, n, 0.8f, 0.8f, 0.8f, 1);
+        snprintf(n, sizeof n, "border%sRadius", corners[i]);
+        style_px(t, n, height / 2);
+    }
+    style_color(t, "backgroundColor", 1, 1, 1, 1);
+    style_px(t, "height", height);
+    style_enum(t, "justifyContent", 1); /* Center */
+    style_enum(t, "alignItems", 2);     /* Center */
+    void *l = new_label(caption, 14, 0, 1);
+    style_color(l, "color", 0.30f, 0.31f, 0.29f, 1);
+    add_child(t, l);
+    if (label) *label = l;
+    add_child(parent, t);
+    il_gchandle_new(t, 0);
+    return t;
+}
+
 static void click_mod(int i)
 {
     struct mod *m = &g_mods[i];
-    void *others[MAX_WORN + 2];
-    if (m->on && is_out(m->base)) {
-        m->on = 0;
-        /* with others out, a click on her slot dismisses her; the VRM leaves with her */
-        if (character_animators(others, MAX_WORN + 2) > 1) {
-            for (int j = 0; j < MAX_WORN; ++j)
-                if (!strcmp(g_worn[j].character, m->base) && g_worn[j].instance && !g_worn[j].waiting) {
-                    g_worn[j].leaving = 1;
-                    g_worn[j].since = GetTickCount();
-                }
-            bring_out(m->base);
-        }
-    } else {
-        for (int j = 0; j < g_nmods; ++j)
-            if (j != i && !strcmp(g_mods[j].base, m->base)) g_mods[j].on = 0;
-        m->on = 1;
-        /* loaded first; worn_finish brings her out */
-        m->calling = !is_out(m->base);
-    }
-    logf_("mods: %s %s", m->name, m->on ? "on" : "off");
-    mods_save();
-}
-
-static void edit_tick(void)
-{
-    struct mod *m = &g_mods[g_editing];
-    char text[128];
-    void *tf = find_class("UnityEngine.UIElements", "TextField"), *dd = find_class("UnityEngine.UIElements", "DropdownField");
-    string_utf8(invoke(method(tf, "get_value", 0), g_edit_name, NULL), text, sizeof text);
-    for (char *c = text; *c; ++c)
-        if (*c == '\t') *c = ' ';
-    if (text[0] && strcmp(text, m->name)) {
-        snprintf(m->name, sizeof m->name, "%s", text);
-        set_text(g_card_names[g_editing], m->name);
-        mods_save();
-    }
-    char who[128];
-    to_ascii(invoke(method(dd, "get_value", 0), g_edit_base, NULL), text, sizeof text);
-    for (int c = 0; c < g_nchars; ++c) {
-        pretty_character(g_chars[c], who, sizeof who);
-        if (strcmp(who, text) || !strcmp(g_chars[c], m->base)) continue;
-        snprintf(m->base, sizeof m->base, "%s", g_chars[c]);
-        if (m->on)
-            for (int j = 0; j < g_nmods; ++j)
-                if (&g_mods[j] != m && !strcmp(g_mods[j].base, m->base)) g_mods[j].on = 0;
-        card_sub(g_editing);
-        mods_save();
-        logf_("mods: %s now on %s", m->name, m->base);
-        break;
-    }
-    if (!toggled(g_edit_delete)) return;
-    set_toggle(g_edit_delete, 0);
-    if (!g_delete_armed) {
-        g_delete_armed = 1;
-        set_text(g_edit_delete_label, "Click again to delete");
+    struct own *o = own_for(m);
+    if (!o || !o->info) return;
+    char slot[80];
+    if (o->state == OWN_READY) {
+        snprintf(slot, sizeof slot, "Release/%s", o->banner);
+        bring_out(slot); /* its own slot; a second click dismisses it */
         return;
     }
+    o->wanted = !o->wanted;
+    if (o->state == OWN_IDLE || o->state == OWN_FAILED) {
+        o->state = OWN_BASE;
+        o->wanted = 1;
+        o->error[0] = 0;
+    }
+    logf_("mods: %s %s", m->name, o->wanted ? "on" : "off");
+}
+
+/* the element's rectangle inside its parent */
+static int get_rect(void *e, float *r)
+{
+    void *b = invoke(method(ui.element, "get_layout", 0), e, NULL);
+    if (b) memcpy(r, il_object_unbox(b), 4 * sizeof *r);
+    return b && r[2] > 1 && r[3] > 1;
+}
+
+/* A slot of ours whose model is not loaded yet: the game would load the base
+ * character for it. Until the model is there, our element over the button
+ * takes the click. The spinner and the label that says why a character
+ * cannot be used are the game's. */
+static void covers_tick(void *slots)
+{
+    static char names[MAX_CHARS + MAX_MODS][96];
+    int count = unbox_int(invoke(ui.child_count, slots, NULL)), next = 0;
+    if (count > MAX_CHARS + MAX_MODS) count = MAX_CHARS + MAX_MODS;
+    for (int i = 0; i < count; ++i) banner_name(element_at(element_at(slots, i), 0), names[i], sizeof names[i]);
+    /* The game puts new entries last, behind some fifty others. Ours go on
+       top, below the characters that are out. */
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = next; i < count; ++i) {
+            char id[110], name[96];
+            snprintf(id, sizeof id, "Release/%s", names[i]);
+            if (pass ? strncmp(names[i], "linux-", 6) != 0 : !is_out(id)) continue;
+            if (i != next) {
+                void *a[] = { &next, element_at(slots, i) };
+                invoke(method(ui.element, "Insert", 2), slots, a);
+                memcpy(name, names[i], sizeof name);
+                memmove(names[next + 1], names[next], (size_t)(i - next) * sizeof names[0]);
+                memcpy(names[next], name, sizeof name);
+            }
+            ++next;
+        }
+    for (int i = 0; i < count; ++i) {
+        void *slot = element_at(slots, i), *main = element_at(slot, 0), *cover = find_element(slot, "linux-cover", 0);
+        const char *name = names[i];
+        struct own *o = NULL;
+        for (int j = 0; j < MAX_MODS && !o; ++j)
+            if (g_own[j].info && !strcmp(g_own[j].banner, name)) o = &g_own[j];
+        if (o) style_enum(slot, "display", o->gone ? 1 : 0);
+        int busy = o && (o->state == OWN_BASE || o->state == OWN_MODEL || (o->state == OWN_READY && o->wanted));
+        int need = o && o->state != OWN_READY;
+        void *shade = element_at(slot, 2), *reason = element_at(shade, 0), *spinner = element_at(slot, 4);
+        if (cover && !need) {
+            invoke(method(ui.element, "RemoveFromHierarchy", 0), cover, NULL);
+            style_unset(spinner, "display");
+            style_unset(shade, "display");
+            style_unset(shade, "backgroundColor");
+        }
+        if (!need) continue;
+        float r[4];
+        if (!cover) {
+            if (!get_rect(main, r)) continue;
+            cover = new_element(ui.toggle, NULL, "unity-base-field--no-label", "linux-cover");
+            hide_input(cover);
+            no_spacing(cover);
+            style_enum(cover, "position", 1); /* Absolute */
+            style_px(cover, "left", r[0]);
+            style_px(cover, "top", r[1]);
+            style_px(cover, "width", r[2]);
+            style_px(cover, "height", r[3]);
+            int below_gear = 3;
+            void *a[] = { &below_gear, cover };
+            invoke(method(ui.element, "Insert", 2), slot, a);
+            spinner = element_at(slot, 5);
+        } else {
+            spinner = element_at(slot, 5);
+            if (toggled(cover)) {
+                set_toggle(cover, 0);
+                for (int j = 0; j < g_nmods; ++j)
+                    if (!strcmp(g_mods[j].file, o->file)) click_mod(j);
+            }
+        }
+        style_enum(spinner, "display", busy ? 0 : 1);
+        style_enum(shade, "display", o->state == OWN_FAILED ? 0 : 1);
+        if (o->state != OWN_FAILED) continue;
+        style_color(shade, "backgroundColor", 0.12f, 0.12f, 0.12f, 0.9f);
+        set_text(reason, o->error);
+    }
+}
+
+static void build_add_slot(void *slots)
+{
+    void *parent = invoke(ui.get_parent, slots, NULL);
+    if (!parent) return;
+    void *ia[] = { slots };
+    int at = unbox_int(invoke(method(ui.element, "IndexOf", 1), parent, ia));
+    void *box = new_element(ui.element, NULL, NULL, "linux-mods");
+    /* the game's list keeps 16 px on the left for the check icon */
+    style_px(box, "paddingLeft", 17);
+    style_px(box, "paddingRight", 15);
+    style_px(box, "paddingTop", 8);
+    style_px(box, "paddingBottom", 8);
+    g_add_card = add_pill(box, "linux-mods-add", "+  Add a VRM model", 30, NULL);
+    void *a[] = { &at, box };
+    invoke(method(ui.element, "Insert", 2), parent, a);
+    il_gchandle_new(box, 0);
+    g_add_slot = box;
+}
+
+static void *new_dropdown(void *parent, const char *name)
+{
+    void *dd = find_class("UnityEngine.UIElements", "DropdownField");
+    void *e = new_element(dd, NULL, "unity-base-field--no-label menu-dropdown", name);
+    add_child(parent, e);
+    il_gchandle_new(e, 0);
+    return e;
+}
+
+static void set_choices(void *dropdown, const char (*names)[128], int n, int at)
+{
+    /* a List<string>, made from the class of the game's own dropdown list */
+    void *dd = find_class("UnityEngine.UIElements", "DropdownField"), *other = find_in_documents("graphic-dropdown");
+    void *like = other ? invoke(method(dd, "get_choices", 0), other, NULL) : NULL;
+    void *list = like ? il_object_new(il_object_get_class(like)) : NULL;
+    if (!list) return;
+    invoke(method(il_object_get_class(like), ".ctor", 0), list, NULL);
+    for (int i = 0; i < n; ++i) {
+        void *a[] = { il_string_new(names[i]) };
+        invoke(method(il_object_get_class(list), "Add", 1), list, a);
+    }
+    void *a[] = { list }, *b[] = { il_string_new(at >= 0 && at < n ? names[at] : "") };
+    invoke(method(dd, "set_choices", 1), dropdown, a);
+    invoke(method(dd, "SetValueWithoutNotify", 1), dropdown, b);
+}
+
+static int choice(void *dropdown)
+{
+    void *r = invoke(method(find_class("UnityEngine.UIElements", "DropdownField"), "get_index", 0), dropdown, NULL);
+    return r ? *(int32_t *)il_object_unbox(r) : -1;
+}
+
+/* the characters a model can take its animations and voice from */
+static char g_base_ids[MAX_CHARS][128]; /* the game reorders its list */
+static int g_nbases;
+
+static int base_names(const char *current, char (*names)[128], int *at)
+{
+    int n = 0;
+    *at = -1;
+    for (int c = 0; c < g_nchars; ++c) {
+        if (strstr(g_chars[c], "/linux-")) continue;
+        if (!strcmp(g_chars[c], current)) *at = n;
+        snprintf(g_base_ids[n], sizeof g_base_ids[n], "%s", g_chars[c]);
+        pretty_character(g_chars[c], names[n++], 128);
+    }
+    g_nbases = n;
+    return n;
+}
+
+static void show_model(void)
+{
+    static char names[MAX_CHARS][128];
+    int n = 0, at;
+    if (g_vrm_at >= g_nmods) g_vrm_at = 0;
+    for (int i = 0; i < g_nmods; ++i) snprintf(names[n++], 128, "%s", g_mods[i].name);
+    set_choices(g_vrm_pick, names, n, g_vrm_at);
+    void *a[] = { il_string_new(g_mods[g_vrm_at].name) };
+    invoke(method(find_class("UnityEngine.UIElements", "TextField"), "SetValueWithoutNotify", 1), g_vrm_name, a);
+    n = base_names(g_mods[g_vrm_at].base, names, &at);
+    set_choices(g_vrm_base, names, n, at);
+    g_vrm_armed = 0;
+    set_text(g_vrm_delete_label, "Delete");
+}
+
+/* the VRM Models section of the global settings */
+static void build_models(void *common)
+{
+    void *box = new_element(ui.element, NULL, "setting-section", "linux-models");
+    add_title(box, "VRM Models");
+    g_vrm_pick = new_dropdown(box, "linux-model");
+    add_title(box, "Name");
+    void *tf = find_class("UnityEngine.UIElements", "TextField");
+    g_vrm_name = il_object_new(tf);
+    invoke(method(tf, ".ctor", 0), g_vrm_name, NULL);
+    void *input = find_element(g_vrm_name, "unity-text-input", 0);
+    style_px(g_vrm_name, "width", 158);
+    style_px(g_vrm_name, "height", 24);
+    style_px(g_vrm_name, "marginBottom", 6);
+    if (input) {
+        style_color(input, "backgroundColor", 1, 1, 1, 1);
+        style_color(input, "color", 0.30f, 0.31f, 0.29f, 1);
+        no_spacing(input);
+        style_px(input, "paddingLeft", 9);
+        style_px(input, "fontSize", 14);
+    }
+    add_child(box, g_vrm_name);
+    il_gchandle_new(g_vrm_name, 0);
+    add_title(box, "Moves and Voice");
+    g_vrm_base = new_dropdown(box, "linux-model-base");
+    add_note(box, "Used the next time the model comes out.");
+    g_vrm_delete = add_pill(box, "linux-model-delete", "Delete", 26, &g_vrm_delete_label);
+    style_px(g_vrm_delete, "width", 158);
+    style_px(g_vrm_delete, "marginTop", 6);
+    style_px(g_vrm_delete, "marginBottom", 12);
+    add_child(box, new_element(ui.element, NULL, "setting-separator", NULL));
+    add_child(common, box);
+    il_gchandle_new(box, 0);
+    g_vrm_box = box;
+    show_model();
+}
+
+static int multi_mode(void)
+{
+    char text[2048];
+    void *a[] = { il_string_new("UserSetting") };
+    to_ascii(invoke(method(ui.prefs, "GetString", 1), NULL, a), text, sizeof text);
+    return strstr(text, "\"IsMultiCharacterMode\":true") != NULL;
+}
+
+static void delete_model(int i)
+{
+    struct mod *m = &g_mods[i];
+    struct own *o = own_for(m);
     char path[800];
     WCHAR wpath[800];
+    if (o) o->gone = 1; /* wanted_tick sends it away */
     if (mod_path(m, path, sizeof path)) {
         utf8_to_wide(path, wpath, 800);
         DeleteFileW(wpath);
     }
     logf_("mods: deleted %s", m->file);
-    memmove(m, m + 1, (size_t)(g_nmods - g_editing - 1) * sizeof *m);
+    memmove(m, m + 1, (size_t)(g_nmods - i - 1) * sizeof *m);
     g_nmods--;
-    g_editing = -1;
+    g_vrm_stale = 1;
     mods_save();
-    rebuild_mods();
+}
+
+static void models_tick(void)
+{
+    if (!g_nmods) {
+        if (g_vrm_box) invoke(method(ui.element, "RemoveFromHierarchy", 0), g_vrm_box, NULL);
+        g_vrm_box = NULL;
+        return;
+    }
+    if (!g_vrm_box || !invoke(ui.get_parent, g_vrm_box, NULL)) {
+        void *common = g_section && g_nchars ? find_in_documents("common-section") : NULL;
+        if (common) build_models(common);
+        return;
+    }
+    if (g_vrm_stale) {
+        g_vrm_stale = 0;
+        show_model();
+        return;
+    }
+    int at = choice(g_vrm_pick);
+    if (at >= 0 && at < g_nmods && at != g_vrm_at) {
+        g_vrm_at = at;
+        show_model();
+        return;
+    }
+    struct mod *m = &g_mods[g_vrm_at];
+    struct own *o = own_for(m);
+    char text[128];
+    string_utf8(invoke(method(find_class("UnityEngine.UIElements", "TextField"), "get_value", 0), g_vrm_name, NULL), text, sizeof text);
+    for (char *c = text; *c; ++c)
+        if (*c == '\t') *c = ' ';
+    if (text[0] && strcmp(text, m->name)) {
+        snprintf(m->name, sizeof m->name, "%s", text);
+        if (o) own_draw_banner(o, m->name);
+        mods_save();
+    }
+    int b = choice(g_vrm_base);
+    if (b >= 0 && b < g_nbases && strcmp(g_base_ids[b], m->base)) {
+        snprintf(m->base, sizeof m->base, "%s", g_base_ids[b]);
+        mods_save();
+        logf_("mods: %s now moves as %s", m->name, m->base);
+    }
+    if (!toggled(g_vrm_delete)) return;
+    set_toggle(g_vrm_delete, 0);
+    if (!g_vrm_armed++) {
+        set_text(g_vrm_delete_label, "Click again to delete");
+        return;
+    }
+    delete_model(g_vrm_at);
+    g_vrm_at = 0;
+}
+
+/* Gives every model its slot and fits it to its base. Not while it is out: the
+ * game holds on to it. */
+static void slots_tick(void)
+{
+    for (int i = g_nmods - 1; i >= 0; --i) { /* each goes on top */
+        struct mod *m = &g_mods[i];
+        struct own *o = own_for(m);
+        if (!o || o->state == OWN_BASE || o->state == OWN_MODEL || o->wanted || is_live(m)) continue;
+        o->gone = 0;
+        if (!strcmp(o->base, m->base) || own_register(o, m->base, m->name)) continue;
+        /* a base this copy of the game does not have: whoever is out now */
+        current_character(m->base, sizeof m->base);
+        if (!m->base[0] || strstr(m->base, "/linux-")) continue;
+        logf_("mods: %s moves as %s instead", m->name, m->base);
+        if (!own_register(o, m->base, m->name)) snprintf(o->base, sizeof o->base, "%s", m->base);
+        mods_save();
+        g_vrm_stale = 1;
+    }
+    if (g_restored) return;
+    /* The game may be loading the base this very moment, and only one of us
+       can have the bundle open. */
+    static DWORD since;
+    if (!since) since = GetTickCount();
+    int wait = 0;
+    for (int i = 0; i < g_nmods; ++i) wait |= g_mods[i].on && !cached_content(game_info(g_mods[i].base));
+    if (wait && GetTickCount() - since < 6000) return;
+    g_restored = 1;
+    for (int i = 0; i < g_nmods; ++i)
+        if (g_mods[i].on) {
+            struct own *o = own_for(&g_mods[i]);
+            click_mod(i);
+            if (o) o->standin = 1;
+        }
+}
+
+static void wanted_tick(void)
+{
+    static DWORD sent;
+    for (int i = 0; i < MAX_LIVE; ++i)
+        for (int j = 0; j < MAX_MODS; ++j) {
+            struct own *o = &g_own[j];
+            if (!o->gone || !o->info || strcmp(o->file, g_live[i].file) || GetTickCount() - sent < 6000) continue;
+            char slot[80];
+            snprintf(slot, sizeof slot, "Release/%s", o->banner);
+            scan_characters(find_in_documents("character-slots"));
+            /* one character has to stay: alone, its base takes over */
+            bring_out(multi_mode() ? slot : o->base);
+            sent = GetTickCount();
+        }
+    for (int i = 0; i < g_nmods; ++i) {
+        struct own *o = own_for(&g_mods[i]);
+        if (!o || o->state != OWN_READY || (!o->wanted && !o->standin)) continue;
+        int live = is_live(&g_mods[i]);
+        if (live) o->wanted = 0;
+        /* the game ignores a click while it is busy with somebody else */
+        if (GetTickCount() - o->since < (o->tries ? 2500u : 500u)) continue;
+        char slot[80];
+        snprintf(slot, sizeof slot, "Release/%s", o->banner);
+        /* With several characters the base stays until dismissed, and there may
+           be no place for one more. The last one cannot go, so when she is
+           alone that has to wait until after. */
+        if (o->standin && (!multi_mode() || !is_out(o->base))) o->standin = 0;
+        int dismiss = o->standin && g_nout > 1;
+        if (!dismiss && (live || is_out(slot))) continue;
+        o->since = GetTickCount();
+        if (o->tries++ == 8) {
+            o->wanted = o->standin = 0;
+            logf_("own: the game would not bring %s out", o->file);
+            continue;
+        }
+        scan_characters(find_in_documents("character-slots"));
+        bring_out(dismiss ? o->base : slot);
+    }
+}
+
+/* "!file.vrm": clicks that model, for tests */
+static void click_named(const char *file)
+{
+    for (int i = 0; i < g_nmods; ++i)
+        if (!strcmp(g_mods[i].file, file)) click_mod(i);
 }
 
 static void mods_tick(void)
 {
-    static DWORD last_scan;
-    static int loaded;
+    static DWORD last_files;
+    static int loaded, asked;
     char picked[260] = "";
     if (!loaded) {
         mods_load();
         loaded = 1;
     }
+    if (g_game.state != 1) return;
     /* launch.sh answers "Add a VRM model" with the copied file's name */
-    FILE *f = fopen(RUN_DIR "pick-vrm.done", "r");
+    FILE *f = asked ? fopen(RUN_DIR "pick-vrm.done", "r") : NULL;
     if (f) {
+        asked = 0;
         if (!fgets(picked, sizeof picked, f)) picked[0] = 0;
         fclose(f);
         DeleteFileA(RUN_DIR "pick-vrm.done");
         picked[strcspn(picked, "\r\n")] = 0;
     }
-    if (picked[0] || GetTickCount() - last_scan > 2000) {
-        last_scan = GetTickCount();
+    if (picked[0] || GetTickCount() - last_files > 2000) {
+        last_files = GetTickCount();
         if (mods_sync()) {
-            g_editing = -1;
             mods_save();
-            rebuild_mods();
-        }
-        for (int i = 0; picked[0] && i < g_nmods; ++i)
-            if (!strcmp(g_mods[i].file, picked)) {
-                current_character(g_mods[i].base, sizeof g_mods[i].base);
-                g_mods[i].on = 0;
-                click_mod(i);
-                rebuild_mods();
-            }
-    }
-    if (!g_mods_box || !invoke(ui.get_parent, g_mods_box, NULL)) {
-        void *slots = find_in_documents("character-slots");
-        if (slots) build_mods(slots);
-        return;
-    }
-    if (!g_nchars) scan_characters(find_in_documents("character-slots"));
-
-    for (int i = 0; i < g_ncards; ++i) {
-        int worn = g_mods[i].on && is_out(g_mods[i].base);
-        if (toggled(g_cards[i]) != (g_shown[i] == 1)) {
-            click_mod(i);
-            worn = g_mods[i].on && is_out(g_mods[i].base);
-            g_shown[i] = -1;
-        }
-        if (worn != g_shown[i]) {
-            g_shown[i] = worn;
-            set_toggle(g_cards[i], worn);
-            style_enum(g_checks[i], "display", worn ? 0 : 1);
-        }
-        if (toggled(g_gears[i])) {
-            set_toggle(g_gears[i], 0);
-            g_editing = g_editing == i ? -1 : i;
-            rebuild_mods();
-            return;
+            g_vrm_stale = 1;
         }
     }
-    if (g_editing >= 0 && g_editing < g_ncards) edit_tick();
+    void *slots = find_in_documents("character-slots");
+    if (!slots) return;
+    if (!g_add_slot || !invoke(ui.get_parent, g_add_slot, NULL)) build_add_slot(slots);
+    if (!g_nchars) scan_characters(slots);
+    slots_tick();
+    wanted_tick();
+    covers_tick(slots);
+    models_tick();
+    for (int i = 0; picked[0] && i < g_nmods; ++i) {
+        struct own *o = own_for(&g_mods[i]);
+        if (!strcmp(g_mods[i].file, picked) && o && !o->wanted && !is_live(&g_mods[i])) click_mod(i);
+    }
     if (g_add_card && toggled(g_add_card)) {
         set_toggle(g_add_card, 0);
         if ((f = fopen(RUN_DIR "pick-vrm", "w"))) fclose(f);
+        asked = 1;
         logf_("mods: asked for a file");
     }
 }
@@ -2360,14 +3431,21 @@ static void tick(void)
         }
     }
     if (ready < 0) return;
+    /* faces move with every frame, the rest has time */
+    static DWORD last;
+    if (g_faces) face_tick();
+    if (GetTickCount() - last < TICK_MS - 20) return;
+    last = GetTickCount();
     dump_request();
     spoil_version();
     sanrio_tick();
     scene_tick();
     tick_bright();
+    own_tick();
     mods_tick();
-    worn_tick();
-    face_tick();
+    live_tick();
+    portrait_tick();
+    if (!g_faces) face_tick();
 
     /* the game builds every page at start; rebuild ours if it ever goes away */
     if (!g_section || !invoke(ui.get_parent, g_section, NULL)) {
@@ -2452,7 +3530,7 @@ static DWORD WINAPI worker(void *arg)
             held = now;
             PostMessageW(hooked, WM_DMHOOK, held ? 1 : 2, 0);
         }
-        if (waited >= (g_watching ? 10u : g_faces ? 30u : (DWORD)TICK_MS)) {
+        if (waited >= (g_faces ? 16u : (DWORD)TICK_MS)) {
             PostMessageW(hooked, WM_DMHOOK, 0, 0);
             waited = 0;
         }

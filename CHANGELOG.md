@@ -2,6 +2,47 @@
 
 Each section is also the text of the matching GitHub release.
 
+## v0.6.0
+
+Custom characters are now characters of their own. Each VRM model has its own
+slot in the game's list, with its own place and size, instead of being laid over
+a character that is out. The settings look like the rest of the game's menus,
+and the README covers everything the project does.
+
+### Added
+
+- Every VRM model gets a slot in the character list, with a portrait. It can be
+  dragged, resized, stroked and seated on windows like an official character,
+  and comes back after a restart.
+- A model that cannot be used says why in its slot.
+- "VRM Models" under Global Settings: rename a model, choose whose moves and
+  voice it uses, or delete it.
+- Models blink also when their base character has no matching face shapes.
+
+### Changed
+
+- Settings use the game's own headings, checkboxes and sliders.
+- Faces of custom characters follow every frame.
+- The README describes all features, how to use them, custom characters, the
+  Steam launch options, the commands and the files.
+
+### Fixed
+
+- VRM models did not load properly on the current version of the game.
+- Turning off window sitting also removed the settings section with the switch
+  to turn it back on.
+- The game's main thread looked for a newly picked model file with every tick.
+  It now looks only after "Add a VRM model" was clicked.
+
+### Known problems
+
+- The game froze once while starting on my laptop, under heavy load, before the
+  last fix above. I could not make it happen again in 15 starts and do not know
+  the cause. If it happens to you, please open an issue with the output of
+  `tools/report.sh`.
+- After a start, the character a custom one takes its moves from shows up first
+  and is replaced a few seconds later.
+
 ## v0.5.7
 
 Lets the six Sanrio characters share Multi-Character mode with any other
