@@ -270,7 +270,8 @@ main() {
 
     # start the game through bin/dmstart.exe, which loads dmhook.dll as soon as
     # the game starts instead of when ghost.exe gets to it seconds later
-    if [ -n "$BRIDGE" ] && [ "${DM_HOOK:-1}" != 0 ] && [ -f "$DIR/bin/dmstart.exe" ]; then
+    # (also without the bridge, or its switch in the settings would be gone)
+    if [ "${DM_HOOK:-1}" != 0 ] && [ -f "$DIR/bin/dmstart.exe" ]; then
         n=$#
         while [ $n -gt 0 ]; do
             a=$1

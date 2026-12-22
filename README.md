@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/Mihnea8848/desktop-mate-linux)](https://github.com/Mihnea8848/desktop-mate-linux/releases/latest)
 [![License](https://img.shields.io/github/license/Mihnea8848/desktop-mate-linux)](LICENSE)
 [![Downloads](https://img.shields.io/github/downloads/Mihnea8848/desktop-mate-linux/total)](https://github.com/Mihnea8848/desktop-mate-linux/releases)
-[![KDE Plasma 6, Wayland](https://img.shields.io/badge/KDE%20Plasma%206-Wayland-1d99f3?logo=kde&logoColor=white)](#what-works)
+[![KDE Plasma 6, Wayland](https://img.shields.io/badge/KDE%20Plasma%206-Wayland-1d99f3?logo=kde&logoColor=white)](#install)
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/mihnea8848)
 
@@ -20,15 +20,12 @@ KDE Plasma (Wayland) through GE-Proton, without touching the game files.
 On plain Proton the game shows a black box that covers the screen, and the
 character never notices a single window. This project fixes all of that.
 
-It also goes further than the Windows version. It adds things the official app
-does not have, right inside the game's own settings:
+It also adds things the Windows version does not have, such as your own VRM
+models as characters. See [Features](#features).
 
-- Brightness per character
-- A battery saver, and smoother dragging on high refresh rate screens
-- Switches for window sitting and smooth animation
-- **Custom characters:** add your own VRM models to the game's character list.
-  Each one has its own slot, place and size, moves and talks like a character
-  you own, and works with Multi-Character
+[Features](#features) · [Install](#install) · [How to use it](#how-to-use-it) ·
+[Launch options](#launch-options) · [Troubleshooting](#troubleshooting) ·
+[How it works](#how-it-works)
 
 ## Why I made this
 
@@ -41,30 +38,41 @@ found never got past a black box or a heavy screen-streaming workaround.
 People who bought characters for it deserve to use what they own, on the system
 they choose. This repository is for the Linux users.
 
-## What works
+## Features
 
-- Transparent background with real per-pixel alpha
-- Clicking through empty space to the apps below
-- Right-click menu, settings, dragging her around
-- Sitting on the top edge of any window, following it when it moves, falling
-  when it is minimized or closed
-- Reacting to the cursor anywhere on the screen, also over native Wayland apps
-- Tray icon and its menu
-- "Launch at startup" from the game's settings
-- Starting even when the game's own build check refuses to launch it and asks
-  you to update a copy that is already current
-- Sanrio characters in Multi-Character mode alongside any other character,
-  not only each other
-- More settings on the game's own settings page: brightness for each character
-  under Character Settings, and under Global Settings a "Linux Settings" section
-  with a battery saver and switches for window sitting and smooth animation
-- Custom characters: "Add a VRM model" in the character menu copies a `.vrm`
-  file to `~/.local/share/desktop-mate-linux/characters`, gives it a slot in
-  the list and brings it out. A VRM file has no animations or voice, so it uses
-  those of one of your official characters. Pick which one, rename the model or
-  delete it under Global Settings, "VRM Models". Faces follow that character's
-  blinking, expressions and lip sync where she has them, and shading is matched
-  to the game's own characters
+### What makes the game work on Linux
+
+- **Transparent background.** Only the character is drawn, with soft edges and
+  real per-pixel alpha.
+- **Clicks go through.** You can use whatever is under the empty space around
+  her. The clickable area follows her shape.
+- **She sits on your windows.** Drop her on the top edge of a window and she
+  stays on it, rides along when you move it, and falls when you minimize or
+  close it. Native Wayland windows work too.
+- **She follows your cursor** anywhere on the screen, also over Wayland apps.
+- **Tray icon, menus and "Launch at startup"** work. The last one becomes an
+  autostart entry of your desktop.
+- **It starts when the game refuses to.** The game sometimes asks you to update
+  a copy that is already current and closes. That screen is skipped.
+
+### What it adds to the game
+
+- **Custom characters.** Add VRM models to the game's own character list. Each
+  one gets a slot with a portrait, and has its own place and size. It idles, sits,
+  gets dragged and talks like an official character, also in Multi-Character
+  mode. More under [Custom characters](#custom-characters).
+- **Brightness for each character**, for models that look too bright or too
+  dark on your screen.
+- **Battery saver**, which limits the game to 30 FPS.
+- **Smoother dragging.** She moves at your screen's refresh rate while you drag
+  her, instead of 60 FPS.
+- **Sanrio characters with everyone else.** In Multi-Character mode the game only
+  lets them stand with each other. Here they can stand with anyone.
+- **Switches** to turn off window sitting or smooth animation.
+
+None of this changes the game's files.
+
+### Tested on
 
 I run it every day on CachyOS, KDE Plasma 6.8.1 (Wayland), an NVIDIA RTX 4060
 and GE-Proton 11-12. Other setups are untested, so I would love to hear how it
@@ -171,35 +179,133 @@ tools/build-ge-proton.sh
 
 Then restart Steam and run `desktop-mate-linux setup` again.
 
-## Settings
+## How to use it
 
-Set these in the launch options (`DM_FPS=30 /path/to/launch.sh %command%`) or
-in `~/.config/desktop-mate-linux/local.conf`.
+Start Desktop Mate from Steam as usual.
 
-| Variable | Default | What it does |
+| You want to | Do this |
+| --- | --- |
+| Open the menu | Right-click the character, or use the tray icon |
+| Move her | Drag her |
+| Let her sit on a window | Drag her to its top edge and let go |
+| Change the character | Menu, "Change Character" |
+| Show several characters | Turn on "Multi-Character" at the top of that list, then click the ones you want |
+| Start her with your desktop | Menu, "Settings", "Global Settings", "Launch at startup" |
+
+### Custom characters
+
+1. Open the menu, "Change Character", and click "Add a VRM model".
+2. Pick a `.vrm` file. It is copied to
+   `~/.local/share/desktop-mate-linux/characters`, so you can also put files there
+   yourself.
+3. The model gets a slot at the top of the list and comes out after a few
+   seconds. From then on it works like any other slot. The portrait is taken the
+   first time the model is out.
+
+VRM 0.x and 1.0 files both work. [VRoid Hub](https://hub.vroid.com) has many, and
+[VRoid Studio](https://vroid.com/studio) makes them. Check the license of a model
+before you use it.
+
+A VRM file contains no animations and no voice, so a custom character borrows
+them from one of the official characters you have. At first that is the one who
+is out when you add the model. To change it, go to "Settings", "Global Settings",
+"VRM Models", pick the model and choose another character under "Moves and Voice".
+You can rename or delete the model there too. Deleting also removes the copied
+file.
+
+If a model cannot be used, its slot says why.
+
+### Settings inside the game
+
+| Where | Setting | What it does |
 | --- | --- | --- |
-| `DM_FPS` | | Cap below 60 FPS, for example 30 to save battery |
-| `DM_PROTON` | | Use this Proton folder instead of the one chosen in Steam |
-| `DM_SHAPE_INTERVAL` | 200 | How often, in ms, the clickable area is updated |
-| `DM_NO_BRIDGE` | | Set to 1 to turn off window sitting |
-| `DM_HOOK` | 1 | Set to 0 to leave the game's settings page alone |
-| `DM_UPDATE` | on | Set to `off` to stop installs from `get.sh` updating themselves |
-| `DM_UNITY_ARGS` | `-job-worker-count 2` | Extra arguments for the game's Unity player |
-
-The Linux Settings section in the game's settings saves to
-`~/.config/desktop-mate-linux/game.conf`, which is read after `local.conf`.
-
-`local.conf.example` lists a few more for troubleshooting.
+| Character Settings | Brightness | How bright this character is drawn |
+| Global Settings, Linux Settings | Battery saver (30 FPS) | Lower frame rate, less power |
+| | Sit on windows | Whether she notices your windows. Applies on the next start |
+| | Smooth animation | Draws straight to the screen. Turn it off if you see glitches. Applies on the next start |
+| Global Settings, VRM Models | Name, Moves and Voice, Delete | See above |
 
 The first start also sets the game's anti-aliasing to **MSAA (HQ)**. In my
-testing the other anti-aliasing modes look poor under Proton, and MSAA costs
-almost nothing (about 2 W and no frame rate on my laptop). This happens once;
-if you pick another mode in the game's settings afterwards, it stays.
+testing the other modes look poor under Proton, and MSAA costs almost nothing
+(about 2 W and no frame rate on my laptop). This happens once; if you pick another
+mode afterwards, it stays.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `desktop-mate-linux setup` | Points Desktop Mate in Steam at this project. Steam must be closed |
+| `desktop-mate-linux setup --tool NAME` | The same, with a GE-Proton version you name |
+| `desktop-mate-linux remove` | Undoes the setup |
+| `desktop-mate-linux update` | Installs a newer release (only for installs from `get.sh`) |
+| `desktop-mate-linux uninstall` | Undoes the setup and removes an install from `get.sh` |
+| `desktop-mate-linux build-proton` | Smooth animation for [older GE-Proton](#older-ge-proton) |
+| `desktop-mate-linux version` | Prints the installed version |
+
+## Launch options
+
+`desktop-mate-linux setup` fills these in. To do it by hand, right-click Desktop
+Mate in Steam, open Properties, and set the launch options under General. The path
+depends on how you installed it:
+
+```sh
+# pacman package
+/opt/desktop-mate-linux/launch.sh %command%
+
+# get.sh
+/home/YOU/.local/share/desktop-mate-linux/current/launch.sh %command%
+```
+
+Under Compatibility, choose GE-Proton 11-12 or newer.
+
+Options go in front of the path, separated by spaces:
+
+```sh
+DM_FPS=30 /opt/desktop-mate-linux/launch.sh %command%
+DM_FPS=30 DM_NO_BRIDGE=1 /opt/desktop-mate-linux/launch.sh %command%
+```
+
+Tools like `mangohud` or `gamemoderun` go there too, after the options:
+
+```sh
+DM_FPS=30 gamemoderun /opt/desktop-mate-linux/launch.sh %command%
+```
+
+You can also put the options in `~/.config/desktop-mate-linux/local.conf`, one per
+line. That file wins over the launch options, and switches you changed in the game's
+settings win over both.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `DM_FPS` | | Limit below 60 FPS, for example 30 to save battery |
+| `DM_PROTON` | | Use this Proton folder instead of the one chosen in Steam |
+| `DM_NO_BRIDGE` | | `1` starts without the window bridge: no sitting on windows |
+| `DM_HOOK` | `1` | `0` adds nothing to the game: no extra settings, no custom characters |
+| `DM_SHAPE_INTERVAL` | `200` | How often, in ms, the clickable area is updated |
+| `DM_DIRECT` | `1` | `0` copies every frame like older GE-Proton does |
+| `DM_LAUNCH_GUARD` | on | `off` lets the game close itself with "Please update to the latest version" |
+| `DM_SANRIO_MULTI` | on | `off` brings the Sanrio limit in Multi-Character mode back |
+| `DM_UPDATE` | on | `off` stops installs from `get.sh` updating themselves |
+| `DM_UNITY_ARGS` | `-job-worker-count 2` | Arguments for the game's Unity player. More than two workers only cost CPU |
+| `DM_UNITY_LOG` | | `1` writes the game's own log to `/dev/shm/ghost-bridge/unity.log` |
+| `DM_GAME_TRANSPARENT` | `1` | `0` drops the click-through flag of the game window. For troubleshooting |
+
+### Files
+
+| Path | Content |
+| --- | --- |
+| `~/.config/desktop-mate-linux/local.conf` | Your options. Start from `local.conf.example` |
+| `~/.config/desktop-mate-linux/game.conf` | The switches from the game's settings |
+| `~/.config/desktop-mate-linux/brightness.conf` | Brightness of each character |
+| `~/.config/desktop-mate-linux/characters.conf` | Names and base characters of your models |
+| `~/.local/share/desktop-mate-linux/characters` | Your `.vrm` files |
+| `/dev/shm/ghost-bridge` | Logs of the current session |
 
 ## Troubleshooting
 
-Logs are in `/dev/shm/ghost-bridge/`: `launch.log` from the start script and
-`ghost.log` from the window bridge.
+Logs are in `/dev/shm/ghost-bridge/`: `launch.log` from the start script,
+`ghost.log` from the window bridge, and `dmhook.log` from the part inside the
+game.
 
 - Black rectangle around her: the game is not running on GE-Proton 11-7 or
   newer.
@@ -220,6 +326,10 @@ Logs are in `/dev/shm/ghost-bridge/`: `launch.log` from the start script and
   other. That rule is now lifted; `dmhook.log` says "sanrio: freed 6
   characters". Set `DM_SANRIO_MULTI=off` to put it back.
 
+- A custom character does not come out: its slot shows the reason, and
+  `dmhook.log` has more. The character it borrows from must be one you can use
+  in the game.
+
 For a bug report, attach the output of `tools/report.sh`.
 
 ## How it works
@@ -229,8 +339,8 @@ that runs inside the game's Wine session. The helper creates an invisible copy
 of each window there, so the game sees your desktop as if it were on Windows,
 and sends the game's moves and minimizes back to KWin. GE-Proton's overlay
 patch provides the transparency, and a small library loaded into the game adds
-the Linux settings to its settings page and loads custom
-characters with the VRM loader the game already ships. The details, and
+the extra settings and loads custom characters with the VRM loader the game
+already ships. The details, and
 everything I measured, are in [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Roadmap
