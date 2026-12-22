@@ -93,7 +93,7 @@ when that fails it unloads the character and stops rendering, which looks like
 a frozen image. `launch.sh` watches the link and restores it, and
 `tools/run-in-game.sh` starts test programs with the right environment.
 
-## Linux Patch Settings in the game's settings
+## Linux Settings in the game's settings
 
 `dmstart.exe` loads `dmhook.dll` into the game process as it starts
 (`ghost.exe` does too, for when the game was started another way). The game
@@ -139,46 +139,70 @@ reason to `dmhook.log` and does nothing else.
 
 ## Custom characters
 
-The game still ships UniVRM 1.0, the VRM loader from its custom character days,
-so `dmhook.dll` loads a model with `Vrm10.LoadPathAsync` (VRM 0.x files are
-migrated by UniVRM). UniVRM's URP material generator throws inside the game, so
-the default one is used and every material is then moved to the game's own
-`Hidden/DesktopMate MToon` shader, which keeps all MToon settings.
+A custom character is an entry of the game's own character list, so the game
+gives it a slot, a place, a size, settings, dragging and window sitting as it
+does for the others. A VRM file has no animations and no voice; those come from
+an official character, its base.
 
-A loaded model is put on a character that is out, not next to her:
+The game's classes have new names in every version. `game_find` looks for the
+four it needs by the types of their methods: the character info (an id, a banner
+texture, a schedule), the list of them, the cache of loaded characters and the
+loader. The objects come from the game's VContainer container.
 
-- It gets her parent, place and rotation (turned 180 degrees, VRM 1.0 faces the
-  other way), is scaled to her hip height (`Animator.humanScale`) so it sits on
-  windows at the same spot, and goes on the layer her camera draws.
-- `UniHumanoid.HumanPoseTransfer` copies her pose to it every frame. Her own
-  meshes are hidden, so her skeleton keeps running the game's animations, IK,
-  colliders and voice.
-- Her face blend shapes (blinks, the mouth shapes of the lip sync, wink, angry,
-  sad, surprised) drive the model's VRM expressions every 30 ms.
-- Shading is matched to her lilToon materials: shadow edge at half-lambert
-  0.36 with blur 0.14 (MToon shift 0.28, toony 0.86), a 30% rim light, no
-  real-time shadows received. A model without a shade texture shades its main
-  texture with lilToon's default shadow tint; otherwise its shadows stayed
-  invisible.
+1. The base is loaded with the game's loader, without being shown. The loader
+   also says whether the character may be used, and its answer counts for the
+   custom one too. In the cache we count as one of her users, so she stays
+   loaded: her asset bundle can only be open once.
+2. The model is loaded with `Vrm10.LoadPathAsync` of UniVRM 1.0, which the game
+   still ships (VRM 0.x files are migrated by it). Without a material generator
+   it picks the URP one, whose shader is not in the game, so it gets
+   `BuiltInVrm10MaterialDescriptorGenerator`. Every material is then moved to
+   the game's `Hidden/DesktopMate MToon` shader, which keeps all MToon settings.
+3. A copy of the base's prefab gets the model's skeleton, meshes and humanoid
+   avatar. Her Animator stays because the setter for its controller was stripped
+   from the game; with the new avatar the same animations move the model. Her
+   colliders for dragging, stroking and sitting move to the same bones of the
+   model, scaled by `Animator.humanScale`. Her meshes, cloth and props go, except
+   those with blend shapes, which stay without materials.
+4. The prefab goes into the cache and a copy of the base's info into the list,
+   with its own banner and the id `linux-<model>/../<base>`. The loader builds
+   the bundle's path from the id, so this one leads to the base's file.
 
-The Mods list is built above the game's character list with the same layout
-classes (`character-slot`, the green `character-slot__choice-icon`). Each
-`.vrm` in `~/.local/share/desktop-mate-linux/characters` is a mod with a name
-(by default the one in the model's metadata), a base character and an on/off
-state, saved in `characters.conf` next to `game.conf`. The base character is
-the one whose animations and voice the mod uses. "Add a VRM model" asks
-`launch.sh` for a file through `/dev/shm/ghost-bridge/pick-vrm`, since neither
-Wine nor Steam's container has a file dialog that fits; `launch.sh` opens
-kdialog or zenity on the host and copies the file into the folder.
+Other details:
 
-Turning a mod on loads the model hidden first, then presses the base
-character's own slot button (`Clickable.Invoke`) and puts the model on her as
-soon as her model exists, so the original never shows. Turning it off with
-other characters out dismisses her the same way and keeps the model until the
-game removes her. Who is out comes from the scene: the game's
-`CharacterSlot/N` preferences are not cleared when a character is dismissed.
-A character's animator is matched to the game's id by how alike the names are,
-because they differ (`Cha_TurumakiMaki` for `Release/AHS_TsurumakiMaki`).
+- The base's face blend shapes (blinks, the mouth shapes of the lip sync, wink,
+  angry, sad, surprised) drive the model's VRM expressions with every frame. A
+  base whose shapes have other names gives nothing to follow, and the model only
+  blinks.
+- Shading is matched to the lilToon materials of the official characters: shadow
+  edge at half-lambert 0.36 with blur 0.14 (MToon shift 0.28, toony 0.86), a 30%
+  rim light, no real-time shadows received. A model without a shade texture
+  shades its main texture with lilToon's default shadow tint; otherwise its
+  shadows stayed invisible.
+- `updateWhenOffscreen` is on for the model's meshes. Their bounds do not fit
+  every pose, and Unity left out the body of a character standing at the edge of
+  the screen.
+- The banner is drawn with GDI. The portrait on it is taken by a camera in front
+  of the head the first time the model is out and kept in `portraits/` next to
+  `game.conf`.
+
+The game saves the id in each slot and at the next start expects all of them in
+its list. Ours are not in it that early, and the start would stop halfway. So
+the call that saves the slots goes through `save_slots`, which writes the base's
+id instead. After a start the base comes back, and the custom character takes
+over from her when it is loaded. Place and size are saved under the character's
+own id and are not affected. Without the patch only the base comes back.
+
+Models are loaded when they are first used. Until then an element over the slot
+takes the click, because the game would load the base for it. The spinner and
+the label for errors are the game's own.
+
+Each `.vrm` in `~/.local/share/desktop-mate-linux/characters` is a model with a
+name (by default the one in its metadata), a base and an on/off state, saved in
+`characters.conf` next to `game.conf`. "Add a VRM model" asks `launch.sh` for a
+file through `/dev/shm/ghost-bridge/pick-vrm`, since neither Wine nor Steam's
+container has a file dialog that fits; `launch.sh` opens kdialog or zenity on the
+host and copies the file into the folder.
 
 ## Smooth animation
 

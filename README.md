@@ -26,9 +26,9 @@ does not have, right inside the game's own settings:
 - Brightness per character
 - A battery saver, and smoother dragging on high refresh rate screens
 - Switches for window sitting and smooth animation
-- **Custom characters:** load your own VRM models from a "Mods" list in the
-  character menu. Each one moves and talks like a character you own, also with
-  Multi-Character
+- **Custom characters:** add your own VRM models to the game's character list.
+  Each one has its own slot, place and size, moves and talks like a character
+  you own, and works with Multi-Character
 
 ## Why I made this
 
@@ -55,16 +55,16 @@ they choose. This repository is for the Linux users.
   you to update a copy that is already current
 - Sanrio characters in Multi-Character mode alongside any other character,
   not only each other
-- A "Linux Patch Settings" section at the bottom of both tabs of the game's
-  own settings page: brightness for each character under Character Settings,
-  and a battery saver and switches for window sitting and smooth animation
-  under Global Settings
+- More settings on the game's own settings page: brightness for each character
+  under Character Settings, and under Global Settings a "Linux Settings" section
+  with a battery saver and switches for window sitting and smooth animation
 - Custom characters: "Add a VRM model" in the character menu copies a `.vrm`
-  file to `~/.local/share/desktop-mate-linux/characters` and puts it on the
-  character that is out. The gear on a mod changes its name and the character
-  whose animations and voice it uses, or deletes it. Faces follow the
-  character's blinking, expressions and lip sync, and shading is matched to the
-  game's own characters
+  file to `~/.local/share/desktop-mate-linux/characters`, gives it a slot in
+  the list and brings it out. A VRM file has no animations or voice, so it uses
+  those of one of your official characters. Pick which one, rename the model or
+  delete it under Global Settings, "VRM Models". Faces follow that character's
+  blinking, expressions and lip sync where she has them, and shading is matched
+  to the game's own characters
 
 I run it every day on CachyOS, KDE Plasma 6.8.1 (Wayland), an NVIDIA RTX 4060
 and GE-Proton 11-12. Other setups are untested, so I would love to hear how it
@@ -79,8 +79,10 @@ goes on yours, good or bad.
 - CPU use is high: about one core on my laptop.
 - Flatpak Steam is untested.
 - Custom characters are drawn with the game's MToon shader, so they look close
-  to the official characters but not the same. A VRM file the game cannot read
-  is skipped; the reason is in `/dev/shm/ghost-bridge/dmhook.log`.
+  to the official characters but not the same. When a file cannot be used, its
+  slot says why; more is in `/dev/shm/ghost-bridge/dmhook.log`.
+- After a start, the character a custom one takes its animations from shows up
+  first and is replaced a few seconds later.
 
 ## Install
 
@@ -184,7 +186,7 @@ in `~/.config/desktop-mate-linux/local.conf`.
 | `DM_UPDATE` | on | Set to `off` to stop installs from `get.sh` updating themselves |
 | `DM_UNITY_ARGS` | `-job-worker-count 2` | Extra arguments for the game's Unity player |
 
-The Linux Patch Settings section in the game's settings saves to
+The Linux Settings section in the game's settings saves to
 `~/.config/desktop-mate-linux/game.conf`, which is read after `local.conf`.
 
 `local.conf.example` lists a few more for troubleshooting.
@@ -227,7 +229,7 @@ that runs inside the game's Wine session. The helper creates an invisible copy
 of each window there, so the game sees your desktop as if it were on Windows,
 and sends the game's moves and minimizes back to KWin. GE-Proton's overlay
 patch provides the transparency, and a small library loaded into the game adds
-the Linux Patch Settings section to its settings page and loads custom
+the Linux settings to its settings page and loads custom
 characters with the VRM loader the game already ships. The details, and
 everything I measured, are in [docs/how-it-works.md](docs/how-it-works.md).
 
