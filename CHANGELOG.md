@@ -2,7 +2,10 @@
 
 Each section is also the text of the matching GitHub release.
 
-## Unreleased
+## v0.5.7
+
+Lets the six Sanrio characters share Multi-Character mode with any other
+character, instead of only with each other.
 
 ### Added
 
