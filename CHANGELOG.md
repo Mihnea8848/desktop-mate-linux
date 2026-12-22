@@ -2,6 +2,16 @@
 
 Each section is also the text of the matching GitHub release.
 
+## Unreleased
+
+### Added
+
+- Sanrio characters can share Multi-Character mode with any other character
+  (#42). The game ships a rule pairing the six of them only with each other;
+  `dmhook.dll` now lifts it at runtime. The separate rule that stops a
+  character standing beside her own seasonal variant is left in place.
+  `DM_SANRIO_MULTI=off` restores the original limit.
+
 ## v0.5.6
 
 Fixes Desktop Mate 1.18 showing "Please update to the latest version" and

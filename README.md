@@ -53,6 +53,8 @@ they choose. This repository is for the Linux users.
 - "Launch at startup" from the game's settings
 - Starting even when the game's own build check refuses to launch it and asks
   you to update a copy that is already current
+- Sanrio characters in Multi-Character mode alongside any other character,
+  not only each other
 - A "Linux Patch Settings" section at the bottom of both tabs of the game's
   own settings page: brightness for each character under Character Settings,
   and a battery saver and switches for window sitting and smooth animation
@@ -211,6 +213,10 @@ Logs are in `/dev/shm/ghost-bridge/`: `launch.log` from the start script and
   build check refused to launch it, even though Steam has the current build.
   That screen is now ignored and the game keeps running; `dmhook.log` says
   "the game refused to launch". Set `DM_LAUNCH_GUARD=off` to let it through.
+- A Sanrio character refuses to share Multi-Character mode with a non-Sanrio
+  one: the game ships a rule pairing the six Sanrio characters only with each
+  other. That rule is now lifted; `dmhook.log` says "sanrio: freed 6
+  characters". Set `DM_SANRIO_MULTI=off` to put it back.
 
 For a bug report, attach the output of `tools/report.sh`.
 

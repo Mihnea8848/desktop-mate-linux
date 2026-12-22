@@ -212,6 +212,10 @@ main() {
     # (#38); off brings it back
     [ -n "$DM_LAUNCH_GUARD" ] && export DM_LAUNCH_GUARD
 
+    # the Sanrio characters only share Multi-Character mode with each other
+    # (#42); off restores that limit
+    [ -n "$DM_SANRIO_MULTI" ] && export DM_SANRIO_MULTI
+
     # the game limits itself to 60 FPS; DXVK's limiter costs CPU, so only use
     # it for a lower cap
     if [ -n "$DM_FPS" ] && [ "$DM_FPS" != 0 ]; then
