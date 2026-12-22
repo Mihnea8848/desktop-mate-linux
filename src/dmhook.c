@@ -2187,6 +2187,113 @@ static void *guard_loadscene(void *name, int32_t index, int64_t params, int32_t 
     return r;
 }
 
+/* Issue #42: the six Sanrio characters each ship an AllowList naming only the
+ * other five, and that is what keeps them out of Multi-Character mode with
+ * anyone else; every other character's list is empty. Emptying theirs leaves
+ * them looking like all the rest. DenyList is deliberately left alone: that is
+ * what stops a character sharing the screen with her own seasonal variant. */
+static void sanrio_tick(void)
+{
+    static int mode;                     /* 0 unknown, 1 on, -1 off or gave up */
+    static int tries;
+    static void *klass, *db;
+    static uint32_t off_entries, off_id, off_allow, stride;
+    static DWORD at;
+
+    if (mode == 0) {
+        char off[8] = "";
+        GetEnvironmentVariableA("DM_SANRIO_MULTI", off, sizeof off);
+        mode = strcmp(off, "off") ? 1 : -1;
+        if (mode < 0) logf_("sanrio unlock off");
+    }
+    if (mode < 0) return;
+    if (at && GetTickCount() - at < 1000) return;    /* once a second is plenty */
+    at = GetTickCount();
+
+    if (!klass) {
+        /* the database lives in an asset bundle, so it may not be loaded yet */
+        if (++tries > 30) {
+            logf_("sanrio: no character database after %d tries, giving up", tries - 1);
+            mode = -1;
+            return;
+        }
+        void **asms = NULL;
+        size_t n = 0;
+        asms = il_domain_get_assemblies(il_domain_get(), &n);
+        for (size_t i = 0; i < n && !klass; ++i)
+            klass = il_class_from_name(il_assembly_get_image(asms[i]),
+                                       "DesktopMate.Sdk.Character", "CharacterTypeDatabase");
+        if (!klass) return;
+    }
+
+    if (!stride) {
+        void *e = find_class("DesktopMate.Sdk.Character", "CharacterTypeDatabase/Entry");
+        if (!e) { mode = -1; return; }
+        void *iter = NULL, *f;
+        uint32_t last = 0;
+        while ((f = il_class_get_fields(e, &iter))) {
+            const char *n = il_field_get_name(f);
+            uint32_t o = il_field_get_offset(f);
+            if (!strcmp(n, "MascotId")) off_id = o;
+            else if (!strcmp(n, "AllowList")) off_allow = o;
+            if (o > last) last = o;
+        }
+        iter = NULL;
+        while ((f = il_class_get_fields(klass, &iter)))
+            if (!strcmp(il_field_get_name(f), "Entries")) off_entries = il_field_get_offset(f);
+        if (!off_id || !off_allow || !off_entries) {
+            logf_("sanrio: the character database is not laid out as expected");
+            mode = -1;
+            return;
+        }
+        /* Entry is a struct: its field offsets carry the 0x10 object header that
+         * the unboxed array elements do not have, and its last field is a pointer */
+        stride = last + 8 - 0x10;
+        off_id -= 0x10;
+        off_allow -= 0x10;
+    }
+
+    /* the first word of a live object is its class; if it no longer matches, the
+     * database we cached is gone and writing to it would corrupt whatever took it */
+    if (db && *(void **)db != klass) db = NULL;
+
+    if (!db) {
+        void *res = find_class("UnityEngine", "Resources");
+        void *m = res ? il_class_get_method_from_name(res, "FindObjectsOfTypeAll", 1) : NULL;
+        void *arr = NULL;
+        if (m) {
+            void *args[] = { il_type_get_object(il_class_get_type(klass)) };
+            arr = invoke(m, NULL, args);
+        }
+        if (!arr && ui.find_objects) {
+            int none = 0;
+            void *args[] = { il_type_get_object(il_class_get_type(klass)), &none };
+            arr = invoke(ui.find_objects, NULL, args);
+        }
+        uintptr_t n = arr ? *(uintptr_t *)((char *)arr + 0x18) : 0;
+        if (!n) return;                  /* not loaded yet; try again next second */
+        db = ((void **)((char *)arr + 0x20))[0];
+    }
+
+    void *entries = *(void **)((char *)db + off_entries);
+    uintptr_t n = entries ? *(uintptr_t *)((char *)entries + 0x18) : 0;
+    char *base = (char *)entries + 0x20;
+    int freed = 0;
+    for (uintptr_t i = 0; i < n; ++i) {
+        char *e = base + i * stride;
+        char name[64] = "";
+        void *id = *(void **)(e + off_id);
+        if (id) to_ascii(id, name, sizeof name);
+        if (strncmp(name, "sanrio_", 7)) continue;
+        void *allow = *(void **)(e + off_allow);
+        if (!allow || !*(uintptr_t *)((char *)allow + 0x18)) continue;
+        *(uintptr_t *)((char *)allow + 0x18) = 0;
+        ++freed;
+    }
+    if (freed) logf_("sanrio: freed %d character%s for multi-character mode",
+                     freed, freed > 1 ? "s" : "");
+}
+
 static void guard_launch(void)
 {
     static int done;
@@ -2255,6 +2362,7 @@ static void tick(void)
     if (ready < 0) return;
     dump_request();
     spoil_version();
+    sanrio_tick();
     scene_tick();
     tick_bright();
     mods_tick();

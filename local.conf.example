@@ -32,6 +32,10 @@
 # build check fails, instead of ignoring it (#38).
 #DM_LAUNCH_GUARD=off
 
+# Keep the game's limit of pairing the Sanrio characters only with each other in
+# Multi-Character mode, instead of letting them stand with anyone (#42).
+#DM_SANRIO_MULTI=off
+
 # Installs from get.sh look for a new release once a day; off stops that.
 #DM_UPDATE=off
 
